@@ -24,12 +24,13 @@ static bool parse_target(const std::string& s, GpukcTargetKind& out) {
     if (s == "sm80"  || s == "sm_80") { out = GPUKC_TARGET_SM80; return true; }
     if (s == "sm86"  || s == "sm_86" || s == "ampere") { out = GPUKC_TARGET_SM86; return true; }
     if (s == "sm89"  || s == "sm_89" || s == "ada" || s == "sass" || s == "nvidia") { out = GPUKC_TARGET_SM89; return true; }
+    if (s == "sm90"  || s == "sm_90" || s == "hopper" || s == "h100") { out = GPUKC_TARGET_SM90; return true; }
     return false;
 }
 
 static const char* target_name(GpukcTargetKind t) {
-    static const char* N[] = {"RDNA2 (gfx1030)", "RDNA3 (gfx1100)", "RDNA4 (gfx1200)", "SASS (sm_75)", "SASS (sm_80)", "SASS (sm_86)", "SASS (sm_89)"};
-    return N[uint32_t(t) <= uint32_t(GPUKC_TARGET_SM89) ? uint32_t(t) : 1u];
+    static const char* N[] = {"RDNA2 (gfx1030)", "RDNA3 (gfx1100)", "RDNA4 (gfx1200)", "SASS (sm_75)", "SASS (sm_80)", "SASS (sm_86)", "SASS (sm_89)", "SASS (sm_90)"};
+    return N[uint32_t(t) <= uint32_t(GPUKC_TARGET_SM90) ? uint32_t(t) : 1u];
 }
 
 int main(int argc, char** argv) {
@@ -41,7 +42,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") {
-            std::printf("Usage: gpukc [--target rdna2|rdna3|rdna4|sm75|sm80|sm86|sm89] [--backend auto|hip|cuda|cpu] [--hsaco|--cubin] [--repeat N] <in.ptx|dir> [-o <out|dir>]\n");
+            std::printf("Usage: gpukc [--target rdna2|rdna3|rdna4|sm75|sm80|sm86|sm89|sm90] [--backend auto|hip|cuda|cpu] [--hsaco|--cubin] [--repeat N] <in.ptx|dir> [-o <out|dir>]\n");
             return 0;
         } else if (a == "--target" && i + 1 < argc) { if (!parse_target(argv[++i], target)) { std::fprintf(stderr, "Unknown target: %s\n", argv[i]); return 1; } }
         else if (a == "--backend" && i + 1 < argc) { std::string b = argv[++i]; if (b == "hip") backend = GPUKC_BACKEND_HIP; else if (b == "cuda") backend = GPUKC_BACKEND_CUDA; else if (b == "cpu") backend = GPUKC_BACKEND_CPU; else if (b != "auto") { std::fprintf(stderr, "Unknown backend: %s\n", b.c_str()); return 1; } }

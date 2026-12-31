@@ -103,6 +103,7 @@ static bool sm_to_target(int sm, GpukcTargetKind& out) {
     if (sm == 80) { out = GPUKC_TARGET_SM80; return true; }
     if (sm == 86) { out = GPUKC_TARGET_SM86; return true; }
     if (sm == 89) { out = GPUKC_TARGET_SM89; return true; }
+    if (sm == 90) { out = GPUKC_TARGET_SM90; return true; }
     return false;
 }
 
@@ -126,7 +127,7 @@ int main() {
     }
 
     int fails = 0;
-    const GpukcTargetKind targets[] = {GPUKC_TARGET_SM75, GPUKC_TARGET_SM80, GPUKC_TARGET_SM86, GPUKC_TARGET_SM89};
+    const GpukcTargetKind targets[] = {GPUKC_TARGET_SM75, GPUKC_TARGET_SM80, GPUKC_TARGET_SM86, GPUKC_TARGET_SM89, GPUKC_TARGET_SM90};
     for (GpukcTargetKind t : targets) {
         std::vector<uint8_t> oc(cases.size() * 16384), og(cases.size() * 16384);
         std::vector<GpukcKernelResult> rc(cases.size()), rg(cases.size());
@@ -140,7 +141,7 @@ int main() {
         }
     }
     if (fails) return 1;
-    std::printf("[PASS] 4/4 SASS targets (sm_75/80/86/89) x %zu PTX kernels compiled bit-exact on %s\n", cases.size(), cuda ? "CUDA GPU == CPU" : "CPU");
+    std::printf("[PASS] 5/5 SASS targets (sm_75/80/86/89/90) x %zu PTX kernels compiled bit-exact on %s\n", cases.size(), cuda ? "CUDA GPU == CPU" : "CPU");
 
     CudaApi cu;
     if (cu.init()) {

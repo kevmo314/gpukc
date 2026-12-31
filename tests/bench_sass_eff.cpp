@@ -11,7 +11,7 @@
 using Clock = std::chrono::high_resolution_clock;
 
 struct CudaApi {
-    void* lib = nullptr; void* ctx = nullptr; int dev = 0;
+    void* lib = nullptr; void* ctx = nullptr; int dev = 0, sm = 89;
     int (*cuInit)(unsigned) = nullptr;
     int (*cuDeviceGetCount)(int*) = nullptr;
     int (*cuDeviceGet)(int*, int) = nullptr;
@@ -52,6 +52,9 @@ struct CudaApi {
             int d = 0, sms = 0; cuDeviceGet(&d, i); cuDeviceGetAttribute(&sms, 16, d);
             if (sms > best_sms) { best_sms = sms; best = i; }
         }
+        int mj = 8, mn = 9;
+        cuDeviceGetAttribute(&mj, 75, best); cuDeviceGetAttribute(&mn, 76, best);
+        sm = mj * 10 + mn;
         return cuDeviceGet(&dev, best) == 0 && cuDevicePrimaryCtxRetain(&ctx, dev) == 0 && cuCtxSetCurrent(ctx) == 0;
     }
 
@@ -80,10 +83,12 @@ int main() {
     cu.cuMemcpyHtoD(d1, h.data(), size_t(N) * 4);
     cu.cuMemcpyHtoD(d2, h.data(), size_t(N) * 4);
 
+    GpukcTargetKind tgt = (cu.sm == 90) ? GPUKC_TARGET_SM90 : (cu.sm == 86 ? GPUKC_TARGET_SM86 : (cu.sm == 80 ? GPUKC_TARGET_SM80 : (cu.sm == 75 ? GPUKC_TARGET_SM75 : GPUKC_TARGET_SM89)));
+    char sm_str[16]; std::snprintf(sm_str, sizeof(sm_str), "sm_%d", cu.sm);
     auto run = [&](const char* name, unsigned gx, unsigned gy, unsigned bx, unsigned by, void** args, int iters) {
         std::string ptx_p = std::string("kernels/ptx/") + name + ".ptx";
         std::string ref_p = std::string("build/ref_") + name + ".cubin";
-        std::string cmd = std::string("/usr/local/cuda/bin/ptxas -O3 -arch=sm_89 ") + ptx_p + " -o " + ref_p;
+        std::string cmd = std::string("/usr/local/cuda/bin/ptxas -O3 -arch=") + sm_str + " " + ptx_p + " -o " + ref_p;
         if (std::system(cmd.c_str()) != 0) { std::fprintf(stderr, "ptxas failed on %s\n", name); return; }
 
         std::ifstream f(ptx_p, std::ios::binary | std::ios::ate);
@@ -91,9 +96,9 @@ int main() {
         f.read(reinterpret_cast<char*>(ptx.data()), ptx.size());
         std::vector<uint8_t> out(16384);
         GpukcKernelJob job = {0, uint32_t(ptx.size())}; GpukcKernelResult res{};
-        gpukc_compile_batch(ctx, GPUKC_TARGET_SM89, ptx.data(), ptx.size(), &job, 1, out.data(), out.size(), &res, nullptr);
+        gpukc_compile_batch(ctx, tgt, ptx.data(), ptx.size(), &job, 1, out.data(), out.size(), &res, nullptr);
         std::vector<uint8_t> cubin(gpukc_cubin_size(&res));
-        gpukc_wrap_cubin(GPUKC_TARGET_SM89, out.data() + res.output_offset, &res, cubin.data(), cubin.size());
+        gpukc_wrap_cubin(tgt, out.data() + res.output_offset, &res, cubin.data(), cubin.size());
 
         void *gmod = nullptr, *rmod = nullptr, *gfn = nullptr, *rfn = nullptr;
         cu.cuModuleLoadData(&gmod, cubin.data()); cu.cuModuleGetFunction(&gfn, gmod, name);
@@ -105,7 +110,7 @@ int main() {
         cu.cuModuleUnload(gmod); cu.cuModuleUnload(rmod);
     };
 
-    std::printf("\n=== Emitted SASS (sm_89) Efficiency vs ptxas -O3 on RTX 4090 ===\n");
+    std::printf("\n=== Emitted SASS (%s) Efficiency vs ptxas -O3 ===\n", sm_str);
     std::printf("%-16s %9s %10s %12s %12s %9s\n", "Kernel", "Code", "Regs", "gpukc", "ptxas -O3", "Perf");
     { uint32_t n = N; void* a[] = {&d0, &d1, &d2, &n}; run("vec_add", N / 64, 1, 64, 1, a, 200); }
     { float c0 = 0.73f, c1 = 0.29f; uint32_t it = 64, n = N; void* a[] = {&d0, &d2, &c0, &c1, &it, &n}; run("fma_chain", N / 64, 1, 64, 1, a, 50); }

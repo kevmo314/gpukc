@@ -226,7 +226,7 @@ GpukcStatus gpukc_compile_batch(
     const GpukcKernelJob* jobs, uint32_t njobs, uint8_t* out_buf, size_t out_cap_bytes,
     GpukcKernelResult* res_out, GpukcBatchStats* stats)
 {
-    if (!c || !in_buf || !jobs || !out_buf || !res_out || uint32_t(target) > uint32_t(GPUKC_TARGET_SM89) ||
+    if (!c || !in_buf || !jobs || !out_buf || !res_out || uint32_t(target) > uint32_t(GPUKC_TARGET_SM90) ||
         out_cap_bytes > 0xFFFFFFFFull || (reinterpret_cast<uintptr_t>(out_buf) & 3u))
         return GPUKC_ERR_INVALID_ARG;
     for (uint32_t i = 0; i < njobs; ++i)
@@ -290,10 +290,10 @@ size_t gpukc_wrap_hsaco(GpukcTargetKind target, const uint8_t* code, const Gpukc
 }
 
 size_t gpukc_cubin_size(const GpukcKernelResult* res) {
-    return res ? (gpukc::build_cubin(GPUKC_TARGET_SM89, nullptr, res).size() + (res->output_bytes / 16u) * 4u) : 0;
+    return res ? (gpukc::build_cubin(GPUKC_TARGET_SM90, nullptr, res).size() + (res->output_bytes / 16u) * 4u) : 0;
 }
 size_t gpukc_wrap_cubin(GpukcTargetKind target, const uint8_t* code, const GpukcKernelResult* res, uint8_t* out_elf, size_t out_cap) {
-    if (!code || !res || target < GPUKC_TARGET_SM75 || target > GPUKC_TARGET_SM89 || (res->output_bytes & 15u)) return 0;
+    if (!code || !res || target < GPUKC_TARGET_SM75 || target > GPUKC_TARGET_SM90 || (res->output_bytes & 15u)) return 0;
     auto elf = gpukc::build_cubin(target, code, res);
     if (!out_elf) return elf.size();
     if (elf.size() > out_cap) return 0;

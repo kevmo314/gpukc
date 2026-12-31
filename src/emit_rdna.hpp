@@ -5,12 +5,16 @@ namespace gpukc {
 
 struct RdnaEmitter {
     struct SLoad { uint8_t sr, vd, vh, kind; }; // kind: 0=32b, 1=64b, 2=lo16, 3=hi16
+    struct PendFmac { uint16_t s0; uint8_t d, s1; };
+    struct DsPend { uint8_t vd, dn; };
     uint32_t* buf;
     uint32_t  cap, len, arch, hidden_base, vcc_vid, r_pc, r_tidx, r_tidy, r_tidz;
     uint16_t  v_age[256], vcc_age, valu_seq, valu_ready;
     uint64_t  vm_m[4], ds_m[4], tr_m[4];
     SLoad     sloads[16];
-    uint8_t   vcc_src, nsload, s_cur; // vcc_src: 1=VALU, 2=SALU (RDNA4)
+    PendFmac  pfmac[32];
+    DsPend    ds_q[8];
+    uint8_t   vcc_src, nsload, s_cur, npfmac, nds_q; // vcc_src: 1=VALU, 2=SALU (RDNA4)
     bool      ov, big_cfg, has_vm_p, has_ds_p, has_ds_st, has_tr_p, has_psg_p;
     GpukcStatus st;
 
@@ -20,7 +24,10 @@ struct RdnaEmitter {
     HD_FAST void w2(uint32_t a, uint32_t b) { w(a); w(b); }
 
     HD_FAST void s_wait_lgkm() { w(is_r4() ? 0xBFC70000u : (is_r2() ? 0xBF8CC07Fu : 0xBF89FC07u)); }
-    HD_FAST void s_wait_ds()   { w(is_r4() ? 0xBFC60000u : (is_r2() ? 0xBF8CC07Fu : 0xBF89FC07u)); }
+    HD_FAST void s_wait_ds(uint32_t rem = 0) {
+        rem &= 0x3Fu;
+        w(is_r4() ? (0xBFC60000u | rem) : (is_r2() ? (0xBF8CC07Fu | (rem << 8)) : (0xBF89FC07u | (rem << 4))));
+    }
     HD_FAST void s_wait_vm()   { w(is_r4() ? 0xBFC00000u : (is_r2() ? 0xBF8C3F70u : 0xBF8903F7u)); }
     HD_FAST void s_wait_vs()   { w(is_r4() ? 0xBFC10000u : (is_r2() ? 0xBBFD0000u : 0xBC7C0000u)); }
     HD_FAST void s_depctr()    { w(is_r2() ? 0xBFA30FFFu : 0xBF880FFFu); }
@@ -36,9 +43,28 @@ struct RdnaEmitter {
     }
     HD_FAST void flush_ds() {
         if (!has_ds_p && !has_ds_st) return;
-        s_wait_ds();
+        s_wait_ds(0);
         ds_m[0] = ds_m[1] = ds_m[2] = ds_m[3] = 0;
+        nds_q = 0;
         has_ds_p = has_ds_st = false;
+    }
+    HD_STAGE void flush_ds_for(uint32_t v) {
+        if (!has_ds_p) return;
+        if (has_ds_st || !nds_q) { flush_ds(); return; }
+        int32_t hit = -1;
+        for (int32_t i = int32_t(nds_q) - 1; i >= 0; --i) {
+            if (v >= ds_q[i].vd && v < uint32_t(ds_q[i].vd) + ds_q[i].dn) { hit = i; break; }
+        }
+        if (hit < 0) { flush_ds(); return; }
+        uint32_t rem = uint32_t(nds_q - 1u - uint32_t(hit));
+        s_wait_ds(rem);
+        for (uint32_t i = 0; i < rem; ++i) ds_q[i] = ds_q[uint32_t(hit) + 1u + i];
+        nds_q = uint8_t(rem);
+        ds_m[0] = ds_m[1] = ds_m[2] = ds_m[3] = 0;
+        for (uint32_t i = 0; i < nds_q; ++i)
+            for (uint32_t k = 0; k < ds_q[i].dn; ++k)
+                ds_m[(ds_q[i].vd + k) >> 6] |= (1ull << ((ds_q[i].vd + k) & 63u));
+        has_ds_p = (nds_q > 0);
     }
     HD_FAST void flush_tr() {
         if (!has_tr_p) return;
@@ -70,12 +96,56 @@ struct RdnaEmitter {
         uint32_t idx = s_cur; s_cur = uint8_t(s_cur + need);
         return idx < 10u ? (6u + idx) : (84u + (idx - 10u));
     }
-    HD_FAST void flush_all() { flush_sloads(); flush_vm(); flush_ds(); flush_tr(); }
+    HD_STAGE void flush_fmac() {
+        if (!npfmac) return;
+        uint32_t n = npfmac; npfmac = 0;
+        uint32_t used = 0;
+        auto pair_ok = [](uint16_t sX0, uint8_t vX1, uint16_t sY0, uint8_t vY1) -> bool {
+            if ((vX1 & 3u) == (vY1 & 3u)) return false;
+            if ((sX0 & 0x100u) && (sY0 & 0x100u) && ((sX0 & 3u) == (sY0 & 3u))) return false;
+            if (sX0 < 0x80u && sY0 < 0x80u && sX0 != sY0) return false;
+            return true;
+        };
+        for (uint32_t i = 0; i < n; ++i) {
+            if (used & (1u << i)) continue;
+            const PendFmac& a = pfmac[i];
+            uint32_t match = 0xFFFFFFFFu;
+            for (uint32_t j = i + 1u; j < n; ++j) {
+                if (used & (1u << j)) continue;
+                const PendFmac& b = pfmac[j];
+                if ((a.d & 1u) != (b.d & 1u) && pair_ok(a.s0, a.s1, b.s0, b.s1)) { match = j; break; }
+            }
+            used |= (1u << i);
+            if (match != 0xFFFFFFFFu) {
+                used |= (1u << match);
+                const PendFmac& b = pfmac[match];
+                chk_alu(a.s0, 0x100u | a.s1, 0x100u | a.d);
+                chk_alu(b.s0, 0x100u | b.s1, 0x100u | b.d);
+                w2(0xC8000000u | ((uint32_t(a.s1) & 0xFFu) << 9) | (uint32_t(a.s0) & 0x1FFu),
+                   ((uint32_t(a.d) & 0xFFu) << 24) | (((uint32_t(b.d) >> 1) & 0x7Fu) << 17) | ((uint32_t(b.s1) & 0xFFu) << 9) | (uint32_t(b.s0) & 0x1FFu));
+                v_age[a.d] = valu_seq; v_age[b.d] = valu_seq; valu_seq++;
+            } else {
+                vop2_s0(0x2Bu, a.d, a.s0, a.s1);
+            }
+        }
+    }
+    HD_FAST void queue_fmac(uint32_t vd, uint32_t s0, uint32_t vs1) {
+        if (is_r2()) { vop2_s0(0x2Bu, vd, s0, vs1); return; }
+        bool conflict = (npfmac >= 32u);
+        for (uint32_t i = 0; i < npfmac && !conflict; ++i) {
+            const PendFmac& p = pfmac[i];
+            if (p.d == vd || p.s1 == vd || (p.s0 == (0x100u | vd)) ||
+                vs1 == p.d || (s0 == (0x100u | p.d))) conflict = true;
+        }
+        if (conflict) flush_fmac();
+        pfmac[npfmac++] = {uint16_t(s0), uint8_t(vd), uint8_t(vs1)};
+    }
+    HD_FAST void flush_all() { flush_fmac(); flush_sloads(); flush_vm(); flush_ds(); flush_tr(); }
     HD_FAST void chk_pend_v(uint32_t v) {
         if (v >= 256u) return;
         uint64_t bit = 1ull << (v & 63u);
         if (has_vm_p && (vm_m[v >> 6] & bit)) flush_vm();
-        if (has_ds_p && (ds_m[v >> 6] & bit)) flush_ds();
+        if (has_ds_p && (ds_m[v >> 6] & bit)) flush_ds_for(v);
         if (has_tr_p && (tr_m[v >> 6] & bit)) flush_tr();
     }
 
@@ -225,8 +295,10 @@ struct RdnaEmitter {
         uint32_t dn = (wc == 6u) ? 4u : ((wc == 5u) ? 2u : 1u);
         chk_pend_v(va);
         for (uint32_t k = 0; k < dn; ++k) chk_pend_v(vd + k);
+        if (nds_q >= 8u) flush_ds();
         w2(OP[wc] | (off & 0xFFFFu), ((vd & 0xFFu) << 24) | (va & 0xFFu));
         for (uint32_t k = 0; k < dn; ++k) ds_m[(vd + k) >> 6] |= (1ull << ((vd + k) & 63u));
+        ds_q[nds_q++] = {uint8_t(vd), uint8_t(dn)};
         has_ds_p = true;
     }
     HD_FAST void ds_store(uint32_t va, uint32_t vd, uint32_t off = 0, uint32_t wc = 4u) {
@@ -452,6 +524,8 @@ struct RdnaEmitter {
         bool can_batch = !guarded &&
                          ((in.op == OP_LD_PARAM && PtxIr::ty_bytes(in.ty) >= 4u && dst64 == PtxIr::is_64(in.ty)) ||
                           (in.op == OP_MOV && in.src[0].kind == OK_SREG));
+        bool is_fmac_cand = !guarded && !is_r2() && (in.op == OP_FMA || in.op == OP_MAD) && PtxIr::is_f(in.ty) && !PtxIr::is_64(in.ty);
+        if (!is_fmac_cand) flush_fmac();
         if (!can_batch) flush_sloads();
 
         uint32_t prev_vcc = vcc_vid;
@@ -667,7 +741,10 @@ struct RdnaEmitter {
                     s_mul_s(ir.param_sg[in.dst.id], ir.param_sg[in.src[0].id], ir.param_sg[in.src[1].id]);
                 } else {
                     int32_t sh = PtxIr::pow2_shift(in.src[1], false);
+                    uint32_t s0 = 0, s1 = 0;
                     if (sh > 0) vop2_s0(0x18u, vd, 0x80u + uint32_t(sh), load_op(ir, in.src[0], 1));
+                    else if (try_s0(ir, in.src[1], s1)) vop3(0x32C, vd, 0x100u + load_op(ir, in.src[0], 1), s1);
+                    else if (try_s0(ir, in.src[0], s0)) vop3(0x32C, vd, s0, 0x100u + load_op(ir, in.src[1], 2));
                     else { uint32_t a = load_op(ir, in.src[0], 1), b = load_op(ir, in.src[1], 2); v_mul_lo_u32(vd, a, b); }
                 }
                 break;
@@ -676,6 +753,19 @@ struct RdnaEmitter {
                 if (flt) {
                     if (b64) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
                     uint32_t s0, s1, s2; bool sg_used = false;
+                    bool s0_reg = (in.src[0].kind == OK_REG && !in.src[0].neg && !ir.param_sg[in.src[0].id]);
+                    bool s1_reg = (in.src[1].kind == OK_REG && !in.src[1].neg && !ir.param_sg[in.src[1].id]);
+                    bool s2_dst = (in.src[2].kind == OK_REG && !in.src[2].neg && !ir.param_sg[in.src[2].id] && ir.preg[in.src[2].id] == vd);
+                    if (is_fmac_cand && s2_dst && (s0_reg || s1_reg)) {
+                        bool ok0 = s0_reg ? (s0 = 0x100u + ir.preg[in.src[0].id], true) : try_s0(ir, in.src[0], s0, true);
+                        bool ok1 = s1_reg ? (s1 = 0x100u + ir.preg[in.src[1].id], true) : try_s0(ir, in.src[1], s1, !(ok0 && s0 < 106u));
+                        if (ok0 && ok1 && ((s1 & 0x100u) || (s0 & 0x100u))) {
+                            if (s1 & 0x100u) queue_fmac(vd, s0, s1 & 0xFFu);
+                            else             queue_fmac(vd, s1, s0 & 0xFFu);
+                            break;
+                        }
+                    }
+                    flush_fmac();
                     if (try_s0(ir, in.src[0], s0, !sg_used)) { if (s0 < 106u) sg_used = true; } else s0 = 0x100u + load_op(ir, in.src[0], 1);
                     if (try_s0(ir, in.src[1], s1, !sg_used)) { if (s1 < 106u) sg_used = true; } else s1 = 0x100u + load_op(ir, in.src[1], 2);
                     if (try_s0(ir, in.src[2], s2, !sg_used)) { if (s2 < 106u) sg_used = true; } else s2 = 0x100u + load_op(ir, in.src[2], 6);
@@ -693,13 +783,21 @@ struct RdnaEmitter {
                         v_mul_lo_u32(1, a, b);
                         if (sgn) v_mul_hi_i32(2, a, b); else v_mul_hi_u32(2, a, b);
                     }
-                    uint32_t cl = load_op(ir, in.src[2], 6), ch = load_op_hi(ir, in.src[2], 7);
-                    add64_v(vd, vh, 1, 2, cl, ch);
+                    if (in.src[2].kind == OK_REG && !in.src[2].neg && ir.param_sg[in.src[2].id]) {
+                        uint32_t sg = ir.param_sg[in.src[2].id];
+                        vop3(0x300, vd, sg, 0x101u, 0, 0x6Au);
+                        vop3(0x120, vh, sg + 1u, 0x102u, 0x6Au, 0x7Cu);
+                    } else {
+                        uint32_t cl = load_op(ir, in.src[2], 6), ch = load_op_hi(ir, in.src[2], 7);
+                        add64_v(vd, vh, 1, 2, cl, ch);
+                    }
                 } else if (b64) {
                     st = GPUKC_ERR_UNSUPPORTED_OP;
                 } else {
-                    uint32_t a = load_op(ir, in.src[0], 1), b = load_op(ir, in.src[1], 2);
-                    v_mul_lo_u32(6, a, b);
+                    uint32_t s0 = 0, s1 = 0;
+                    if (try_s0(ir, in.src[1], s1)) vop3(0x32C, 6, 0x100u + load_op(ir, in.src[0], 1), s1);
+                    else if (try_s0(ir, in.src[0], s0)) vop3(0x32C, 6, s0, 0x100u + load_op(ir, in.src[1], 2));
+                    else { uint32_t a = load_op(ir, in.src[0], 1), b = load_op(ir, in.src[1], 2); v_mul_lo_u32(6, a, b); }
                     uint32_t inl = 0;
                     if (in.src[2].kind == OK_IMM32 && !in.src[2].neg) vop2_lit(0x25u, vd, in.src[2].lo, 6);
                     else if (try_s0(ir, in.src[2], inl)) vop2_s0(0x25u, vd, inl, 6);
@@ -1001,12 +1099,13 @@ struct RdnaEmitter {
     }
 
     HD_STAGE GpukcStatus emit(PtxIr& ir, uint32_t target_arch, uint8_t* out_bytes, uint32_t out_cap_bytes, uint32_t& out_len_bytes) {
+        ir.opt_pipeline_loops(4u);
         buf = reinterpret_cast<uint32_t*>(out_bytes);
         cap = out_cap_bytes >> 2; len = 0; ov = false; st = GPUKC_OK; arch = target_arch;
         hidden_base = (ir.param_bytes + 7u) & ~7u;
         vcc_vid = 0xFFFFu; big_cfg = (ir.nbb > 64u);
         has_vm_p = has_ds_p = has_ds_st = has_tr_p = has_psg_p = false;
-        nsload = s_cur = 0;
+        nsload = s_cur = npfmac = nds_q = 0;
         for (uint32_t i = 0; i < 4u; ++i) vm_m[i] = ds_m[i] = tr_m[i] = 0;
         for (uint32_t i = 0; i < 256u; ++i) v_age[i] = 0;
         valu_seq = 1; valu_ready = 0; vcc_age = 0; vcc_src = 0;
@@ -1018,7 +1117,7 @@ struct RdnaEmitter {
         if (ir.uses_tid & 4u) r_tidz = next_r++;
         uint8_t tid_r[3] = {uint8_t(r_tidx), uint8_t(r_tidy), uint8_t(r_tidz)};
         uint8_t cta_sg[3] = {uint8_t(is_r4() ? 0u : 2u), uint8_t(is_r4() ? 0u : 3u), uint8_t(is_r4() ? 0u : 4u)};
-        if (!ir.alloc_regs(next_r, 248, !big_cfg, false, tid_r, cta_sg)) return GPUKC_ERR_OUT_OF_SCRATCH;
+        if (!ir.alloc_regs(next_r, 248, !big_cfg, false, tid_r, cta_sg, clobbers_vcc)) return GPUKC_ERR_OUT_OF_SCRATCH;
 
         // Prologue: unpack workitem IDs into preserved VGPRs so v0..v7 are 100% free scratch
         if (is_r2()) {

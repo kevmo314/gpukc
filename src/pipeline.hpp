@@ -45,6 +45,7 @@ struct Scratch {
         res.error_detail = (st == GPUKC_OK) ? 0u : ir.err_det;
         res.param_bytes = ir.param_bytes;
         res.num_params = ir.num_params;
+        res.flags = ir.has_wgmma ? 1u : 0u;
         for (uint32_t i = 0; i < ir.num_params && i < GPUKC_MAX_PARAMS; ++i) res.params[i] = ir.params[i];
         for (uint32_t i = 0; i < 64; ++i) res.entry_name[i] = ir.entry_name[i];
         return st;

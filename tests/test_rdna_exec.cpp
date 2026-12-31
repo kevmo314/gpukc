@@ -121,12 +121,12 @@ int main() {
 
     // 2. Bit-exact GPU == CPU compilation across all 7 targets
     const GpukcTargetKind all_t[] = {GPUKC_TARGET_RDNA2, GPUKC_TARGET_RDNA3, GPUKC_TARGET_RDNA4,
-                                     GPUKC_TARGET_SM75, GPUKC_TARGET_SM80, GPUKC_TARGET_SM86, GPUKC_TARGET_SM89};
-    const char* all_n[] = {"RDNA2", "RDNA3", "RDNA4", "sm_75", "sm_80", "sm_86", "sm_89"};
+                                     GPUKC_TARGET_SM75, GPUKC_TARGET_SM80, GPUKC_TARGET_SM86, GPUKC_TARGET_SM89, GPUKC_TARGET_SM90};
+    const char* all_n[] = {"RDNA2", "RDNA3", "RDNA4", "sm_75", "sm_80", "sm_86", "sm_89", "sm_90"};
     std::vector<uint8_t> r3_gpu;
     std::vector<GpukcKernelResult> rr3_gpu;
     int fails = 0;
-    for (int ti = 0; ti < 7; ++ti) {
+    for (int ti = 0; ti < 8; ++ti) {
         std::vector<uint8_t> oc(cases.size() * 16384), og(cases.size() * 16384);
         std::vector<GpukcKernelResult> rc(cases.size()), rg(cases.size());
         if (gpukc_compile_batch(cpu, all_t[ti], packed.data(), packed.size(), jobs.data(), cases.size(), oc.data(), oc.size(), rc.data(), nullptr) != GPUKC_OK) return 1;
@@ -140,7 +140,7 @@ int main() {
         if (all_t[ti] == GPUKC_TARGET_RDNA3) { r3_gpu = hip ? og : oc; rr3_gpu = hip ? rg : rc; }
     }
     if (fails) return 1;
-    std::printf("[PASS] 7/7 targets (RDNA2/3/4 + sm_75/80/86/89) x %zu PTX kernels compiled bit-exact on %s\n", cases.size(), hip ? "AMD GPU == CPU" : "CPU");
+    std::printf("[PASS] 8/8 targets (RDNA2/3/4 + sm_75/80/86/89/90) x %zu PTX kernels compiled bit-exact on %s\n", cases.size(), hip ? "AMD GPU == CPU" : "CPU");
 
     // 3. Live execution of EVERY NVIDIA PTX kernel natively on AMD RX 7900 XTX!
     HipRunner runner;

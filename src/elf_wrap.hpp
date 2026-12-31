@@ -236,8 +236,9 @@ static inline std::vector<uint8_t> build_hsaco(GpukcTargetKind target, const uin
 
 static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uint8_t* code, const GpukcKernelResult* res) {
     const char* ename = (res && res->entry_name[0]) ? res->entry_name : "gpukc_main";
-    static constexpr uint32_t SM[4] = {75, 80, 86, 89};
+    static constexpr uint32_t SM[5] = {75, 80, 86, 89, 90};
     uint32_t sm = SM[target - GPUKC_TARGET_SM75];
+    uint32_t pbase = (target == GPUKC_TARGET_SM90) ? 0x210u : 0x160u;
     uint32_t regs = res ? res->num_regs + 2u : 32u;
     if (regs < 8u) regs = 8u;
     if (regs > 255u) regs = 255u;
@@ -273,6 +274,7 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
     uint32_t sn_c0   = shstr.add_str(s_c0.c_str());
     uint32_t sn_txt  = shstr.add_str(s_txt.c_str());
     uint32_t sn_shm  = shstr.add_str(s_shm.c_str());
+    uint32_t sn_comp = shstr.add_str(".nv.compat");
 
     Buf strtab; strtab.u8(0);
     uint32_t st_txt   = strtab.add_str(s_txt.c_str());
@@ -281,7 +283,7 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
     uint32_t st_ename = strtab.add_str(ename);
 
     // Symtab: [0]=NULL, [1]=.text.<e>(shndx=9), [2]=.nv.constant0.<e>(shndx=8), [3]=.nv.shared.<e>(shndx=10), [4]=<e>(GLOBAL FUNC, shndx=9)
-    bool has_shm = (shbytes > 0);
+    bool has_shm = (shbytes > 0), is_sm90 = (target == GPUKC_TARGET_SM90);
     uint32_t fn_sym = has_shm ? 4u : 3u;
     Buf sym;
     put_sym(sym, 0,        0,    0,    0, 0, 0);
@@ -315,8 +317,8 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
     Buf kinfo;
     // EIATTR_CUDA_API_VERSION = 12.0 (0x78)
     kinfo.u8(4); kinfo.u8(0x37); kinfo.u16(4); kinfo.u32(0x78);
-    // EIATTR_PARAM_CBANK: sym=2 (.nv.constant0), offset=0x160, size=pbytes
-    kinfo.u8(4); kinfo.u8(0x0A); kinfo.u16(8); kinfo.u32(2); kinfo.u16(0x0160); kinfo.u16(uint16_t(pbytes));
+    // EIATTR_PARAM_CBANK: sym=2 (.nv.constant0), offset=pbase, size=pbytes
+    kinfo.u8(4); kinfo.u8(0x0A); kinfo.u16(8); kinfo.u32(2); kinfo.u16(uint16_t(pbase)); kinfo.u16(uint16_t(pbytes));
     // EIATTR_CBANK_PARAM_SIZE
     kinfo.u8(3); kinfo.u8(0x19); kinfo.u16(uint16_t(pbytes));
     // EIATTR_KPARAM_INFO for each param (reverse ordinal matches ptxas)
@@ -350,7 +352,7 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
     elf.align(4);
     uint64_t ki_off  = elf.d.size(); elf.raw(kinfo.d.data(), kinfo.d.size());
     elf.align(4);
-    uint64_t c0_off  = elf.d.size(), c0_sz = 0x160u + pbytes;
+    uint64_t c0_off  = elf.d.size(), c0_sz = pbase + pbytes;
     elf.zpad(c0_sz);
     elf.align(128);
     uint64_t txt_off = elf.d.size();
@@ -360,9 +362,18 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
         elf.u64(0x000FC00000000000ull);
     }
     uint64_t shm_off = elf.d.size();
+    uint8_t comp90[36] = {
+        0x02,0x09,0x00,0x00, 0x02,0x02,0x01,0x00, 0x02,0x05,0x05,0x00,
+        0x03,0x07,0x01,0x01, 0x02,0x03,0x00,0x00, 0x02,0x06,0x01,0x00,
+        0x04,0x0b,0x08,0x00, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00
+    };
+    if (res->flags & 1u) { comp90[2] = 1u; comp90[6] = 4u; } // sm_90a accelerator ISA
+    elf.align(4);
+    uint64_t comp_off = elf.d.size();
+    if (is_sm90) elf.raw(comp90, sizeof(comp90));
 
-    // Section headers (10 or 11 sections)
-    uint16_t nsec = has_shm ? 11u : 10u;
+    // Section headers (10, 11, or 12 sections)
+    uint16_t nsec = uint16_t(10u + (has_shm ? 1u : 0u) + (is_sm90 ? 1u : 0u));
     elf.align(8);
     uint64_t sh_off = elf.d.size();
     put_shdr(elf, 0,        0,          0,          0, 0,       0,                0, 0,      0,   0);
@@ -376,6 +387,7 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
     put_shdr(elf, sn_c0,    1,          0x42,       0, c0_off,  c0_sz,            0, 9,      4,   0);
     put_shdr(elf, sn_txt,   1,          0x06,       0, txt_off, cpad,             3, (regs << 24) | fn_sym, 128, 0);
     if (has_shm) put_shdr(elf, sn_shm, 8, 0x43, 0, shm_off, shbytes, 0, 9, 4, 0);
+    if (is_sm90) put_shdr(elf, sn_comp, 0x70000086u, 0, 0, comp_off, sizeof(comp90), 0, 0, 4, 0);
 
     // Program headers (3 PHDRs, or 4 PHDRs when .nv.shared is present, matching nvcc)
     elf.align(8);

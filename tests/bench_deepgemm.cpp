@@ -15,6 +15,9 @@ using Clock = std::chrono::high_resolution_clock;
 struct GpuApi {
     bool is_hip = false;
     void *lib = nullptr, *cu_ctx = nullptr;
+    int cu_sm = 89;
+    int (*cuDeviceGetCount)(int*) = nullptr;
+    int (*cuDeviceGetAttribute)(int*, int, int) = nullptr;
     int (*hipInit)(unsigned) = nullptr;
     int (*hipMalloc)(void**, size_t) = nullptr;
     int (*hipFree)(void*) = nullptr;
@@ -60,18 +63,27 @@ struct GpuApi {
         lib = dlopen("libcuda.so.1", RTLD_NOW);
         if (!lib) lib = dlopen("libcuda.so", RTLD_NOW);
         if (!lib) return false;
-        int dev = 0;
-        return sym(cuInit,"cuInit") && sym(cuDeviceGet,"cuDeviceGet") &&
-               sym(cuDevicePrimaryCtxRetain,"cuDevicePrimaryCtxRetain") && sym(cuCtxSetCurrent,"cuCtxSetCurrent") &&
-               (sym(cuMemAlloc,"cuMemAlloc_v2") || sym(cuMemAlloc,"cuMemAlloc")) &&
-               (sym(cuMemFree,"cuMemFree_v2") || sym(cuMemFree,"cuMemFree")) &&
-               (sym(cuMemcpyHtoD,"cuMemcpyHtoD_v2") || sym(cuMemcpyHtoD,"cuMemcpyHtoD")) &&
-               (sym(cuMemcpyDtoH,"cuMemcpyDtoH_v2") || sym(cuMemcpyDtoH,"cuMemcpyDtoH")) &&
-               sym(cuModuleLoadData,"cuModuleLoadData") && sym(cuModuleLoad,"cuModuleLoad") &&
-               sym(cuModuleUnload,"cuModuleUnload") && sym(cuModuleGetFunction,"cuModuleGetFunction") &&
-               sym(cuLaunchKernel,"cuLaunchKernel") && sym(cuCtxSynchronize,"cuCtxSynchronize") &&
-               cuInit(0) == 0 && cuDeviceGet(&dev, 0) == 0 &&
-               cuDevicePrimaryCtxRetain(&cu_ctx, dev) == 0 && cuCtxSetCurrent(cu_ctx) == 0;
+        if (!(sym(cuInit,"cuInit") && sym(cuDeviceGetCount,"cuDeviceGetCount") && sym(cuDeviceGet,"cuDeviceGet") &&
+              sym(cuDeviceGetAttribute,"cuDeviceGetAttribute") &&
+              sym(cuDevicePrimaryCtxRetain,"cuDevicePrimaryCtxRetain") && sym(cuCtxSetCurrent,"cuCtxSetCurrent") &&
+              (sym(cuMemAlloc,"cuMemAlloc_v2") || sym(cuMemAlloc,"cuMemAlloc")) &&
+              (sym(cuMemFree,"cuMemFree_v2") || sym(cuMemFree,"cuMemFree")) &&
+              (sym(cuMemcpyHtoD,"cuMemcpyHtoD_v2") || sym(cuMemcpyHtoD,"cuMemcpyHtoD")) &&
+              (sym(cuMemcpyDtoH,"cuMemcpyDtoH_v2") || sym(cuMemcpyDtoH,"cuMemcpyDtoH")) &&
+              sym(cuModuleLoadData,"cuModuleLoadData") && sym(cuModuleLoad,"cuModuleLoad") &&
+              sym(cuModuleUnload,"cuModuleUnload") && sym(cuModuleGetFunction,"cuModuleGetFunction") &&
+              sym(cuLaunchKernel,"cuLaunchKernel") && sym(cuCtxSynchronize,"cuCtxSynchronize") &&
+              cuInit(0) == 0)) return false;
+        int cnt = 0, best = 0, best_sms = -1, dev = 0, mj = 8, mn = 9;
+        if (cuDeviceGetCount(&cnt) != 0 || cnt <= 0) return false;
+        for (int i = 0; i < cnt; ++i) {
+            int d = 0, sms = 0; cuDeviceGet(&d, i); cuDeviceGetAttribute(&sms, 16, d);
+            if (sms > best_sms) { best_sms = sms; best = i; }
+        }
+        if (cuDeviceGet(&dev, best) != 0) return false;
+        cuDeviceGetAttribute(&mj, 75, dev); cuDeviceGetAttribute(&mn, 76, dev);
+        cu_sm = mj * 10 + mn;
+        return cuDevicePrimaryCtxRetain(&cu_ctx, dev) == 0 && cuCtxSetCurrent(cu_ctx) == 0;
     }
 
     uint64_t alloc(size_t sz) {
@@ -131,15 +143,19 @@ static std::string specialize_ptx(const std::string& base, uint32_t idx, uint32_
 }
 
 int main() {
-    GpukcContext* ctx = gpukc_create(GPUKC_BACKEND_AUTO, nullptr);
+    bool force_cpu = (std::getenv("GPUKC_CPU") != nullptr);
+    GpukcContext* ctx = gpukc_create(force_cpu ? GPUKC_BACKEND_CPU : GPUKC_BACKEND_AUTO, nullptr);
     if (!ctx) { std::fprintf(stderr, "gpukc init failed\n"); return 1; }
     GpukcBackendKind kind = std::strstr(gpukc_backend_name(ctx), "HIP") ? GPUKC_BACKEND_HIP
                           : (std::strstr(gpukc_backend_name(ctx), "CUDA") ? GPUKC_BACKEND_CUDA : GPUKC_BACKEND_CPU);
-    if (kind == GPUKC_BACKEND_CPU) { std::fprintf(stderr, "GPU backend required\n"); gpukc_destroy(ctx); return 1; }
-    GpukcTargetKind tgt = (kind == GPUKC_BACKEND_HIP) ? GPUKC_TARGET_RDNA3 : GPUKC_TARGET_SM89;
-
+    if (kind == GPUKC_BACKEND_CPU && !force_cpu) { std::fprintf(stderr, "GPU backend required\n"); gpukc_destroy(ctx); return 1; }
     GpuApi gpu;
-    if (!gpu.init(kind)) { std::fprintf(stderr, "GPU driver init failed\n"); gpukc_destroy(ctx); return 1; }
+    GpukcBackendKind exec_kind = (kind != GPUKC_BACKEND_CPU) ? kind : (gpu.init(GPUKC_BACKEND_CUDA) ? GPUKC_BACKEND_CUDA : GPUKC_BACKEND_HIP);
+    if (kind != GPUKC_BACKEND_CPU && !gpu.init(kind)) { std::fprintf(stderr, "GPU driver init failed\n"); gpukc_destroy(ctx); return 1; }
+    if (kind == GPUKC_BACKEND_CPU && exec_kind == GPUKC_BACKEND_HIP && !gpu.init(GPUKC_BACKEND_HIP)) { std::fprintf(stderr, "GPU driver init failed\n"); gpukc_destroy(ctx); return 1; }
+    kind = exec_kind;
+    GpukcTargetKind tgt = (kind == GPUKC_BACKEND_HIP) ? GPUKC_TARGET_RDNA3
+                        : (gpu.cu_sm == 90 ? GPUKC_TARGET_SM90 : (gpu.cu_sm == 86 ? GPUKC_TARGET_SM86 : (gpu.cu_sm == 80 ? GPUKC_TARGET_SM80 : (gpu.cu_sm == 75 ? GPUKC_TARGET_SM75 : GPUKC_TARGET_SM89))));
 
     std::ifstream f("kernels/ptx/deepgemm_tile.ptx", std::ios::binary | std::ios::ate);
     if (!f) { std::fprintf(stderr, "Missing kernels/ptx/deepgemm_tile.ptx\n"); return 1; }
@@ -174,8 +190,10 @@ int main() {
             std::fprintf(stderr, "Missing deepgemm_tile in build/ref_amdclang.hsaco\n"); return 1;
         }
     } else {
-        if (std::system("ptxas -O3 -arch=sm_89 kernels/ptx/deepgemm_tile.ptx -o /tmp/ref_deepgemm.cubin") != 0 ||
-            !gpu.load_file(&rmod, "/tmp/ref_deepgemm.cubin") || !gpu.get_fn(&rfn, rmod, "deepgemm_tile")) {
+        char cmd[256];
+        std::snprintf(cmd, sizeof(cmd), "/usr/local/cuda/bin/ptxas -O3 -arch=sm_%d kernels/ptx/deepgemm_tile.ptx -o build/ref_deepgemm.cubin", gpu.cu_sm);
+        if (std::system(cmd) != 0 ||
+            !gpu.load_file(&rmod, "build/ref_deepgemm.cubin") || !gpu.get_fn(&rfn, rmod, "deepgemm_tile")) {
             std::fprintf(stderr, "ptxas reference compile/load failed\n"); return 1;
         }
     }
@@ -237,9 +255,10 @@ int main() {
         gpu.h2d(dSA, hSA.data(), hSA.size() * 4); gpu.h2d(dSB, hSB.data(), hSB.size() * 4);
         void* args[] = {&dA, &dB, &dSA, &dSB, &dC, &M, &N, &K};
         // Warmup GPU clocks first
-        gpu.time_fn(rfn, N / 64, M / 64, 16, 16, args, 20);
-        double g_ms = gpu.time_fn(gfn, N / 64, M / 64, 16, 16, args, 50);
-        double r_ms = gpu.time_fn(rfn, N / 64, M / 64, 16, 16, args, 50);
+        gpu.time_fn(rfn, N / 64, M / 64, 16, 16, args, 200);
+        gpu.time_fn(gfn, N / 64, M / 64, 16, 16, args, 100);
+        double g_ms = gpu.time_fn(gfn, N / 64, M / 64, 16, 16, args, 100);
+        double r_ms = gpu.time_fn(rfn, N / 64, M / 64, 16, 16, args, 100);
         double flops = 2.0 * double(M) * double(N) * double(K);
         double g_tf = (flops / (g_ms * 1e-3)) * 1e-12;
         double r_tf = (flops / (r_ms * 1e-3)) * 1e-12;

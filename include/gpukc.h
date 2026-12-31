@@ -16,6 +16,7 @@ typedef enum {
     GPUKC_TARGET_SM80  = 4, // NVIDIA Ampere (A100)
     GPUKC_TARGET_SM86  = 5, // NVIDIA Ampere (RTX 30)
     GPUKC_TARGET_SM89  = 6, // NVIDIA Ada Lovelace (RTX 40)
+    GPUKC_TARGET_SM90  = 7, // NVIDIA Hopper (H100/GH200)
 } GpukcTargetKind;
 
 typedef enum {
