@@ -1,0 +1,74 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum { GPUKC_BACKEND_AUTO = 0, GPUKC_BACKEND_HIP = 1, GPUKC_BACKEND_CUDA = 2, GPUKC_BACKEND_CPU = 3 } GpukcBackendKind;
+
+typedef enum {
+    GPUKC_TARGET_RDNA2 = 0, // AMD gfx1030 (RX 6000)
+    GPUKC_TARGET_RDNA3 = 1, // AMD gfx1100 (RX 7000)
+    GPUKC_TARGET_RDNA4 = 2, // AMD gfx1200 (RX 9000)
+    GPUKC_TARGET_SM75  = 3, // NVIDIA Turing (RTX 20)
+    GPUKC_TARGET_SM80  = 4, // NVIDIA Ampere (A100)
+    GPUKC_TARGET_SM86  = 5, // NVIDIA Ampere (RTX 30)
+    GPUKC_TARGET_SM89  = 6, // NVIDIA Ada Lovelace (RTX 40)
+} GpukcTargetKind;
+
+typedef enum {
+    GPUKC_OK = 0,
+    GPUKC_ERR_INVALID_ARG = 1,
+    GPUKC_ERR_PARSE = 2,
+    GPUKC_ERR_UNSUPPORTED_OP = 3,
+    GPUKC_ERR_OUT_OF_SCRATCH = 4,
+    GPUKC_ERR_OUTPUT_TOO_SMALL = 5,
+    GPUKC_ERR_GPU_RUNTIME = 6,
+} GpukcStatus;
+
+#define GPUKC_MAX_PARAMS 32
+
+typedef struct { uint32_t input_offset, input_size; } GpukcKernelJob;
+
+typedef struct { uint16_t offset, size; uint8_t is_ptr, pad; } GpukcParamInfo;
+
+typedef struct {
+    uint32_t       status, output_offset, output_bytes;
+    uint32_t       num_instructions, num_regs, shared_bytes, num_barriers, error_detail;
+    uint16_t       param_bytes;
+    uint8_t        num_params, flags;
+    GpukcParamInfo params[GPUKC_MAX_PARAMS];
+    char           entry_name[64];
+} GpukcKernelResult;
+
+typedef struct {
+    double   upload_ms, kernel_ms, download_ms, total_ms;
+    uint32_t succeeded, failed, block_size, active_workers, output_bytes_total;
+} GpukcBatchStats;
+
+typedef struct GpukcContext GpukcContext;
+
+GpukcContext* gpukc_create(GpukcBackendKind backend, const char* kernel_path);
+void          gpukc_destroy(GpukcContext* ctx);
+const char*   gpukc_backend_name(const GpukcContext* ctx);
+const char*   gpukc_device_name(const GpukcContext* ctx);
+void*         gpukc_alloc_pinned(GpukcContext* ctx, size_t bytes);
+void          gpukc_free_pinned(GpukcContext* ctx, void* ptr);
+
+GpukcStatus gpukc_compile_batch(
+    GpukcContext* ctx, GpukcTargetKind target,
+    const uint8_t* packed_ptx, size_t packed_ptx_bytes,
+    const GpukcKernelJob* jobs, uint32_t num_jobs,
+    uint8_t* packed_out, size_t packed_out_cap_bytes,
+    GpukcKernelResult* results_out, GpukcBatchStats* stats_out);
+
+size_t gpukc_hsaco_size(const GpukcKernelResult* res);
+size_t gpukc_wrap_hsaco(GpukcTargetKind target, const uint8_t* code, const GpukcKernelResult* res, uint8_t* out_elf, size_t out_cap);
+size_t gpukc_cubin_size(const GpukcKernelResult* res);
+size_t gpukc_wrap_cubin(GpukcTargetKind target, const uint8_t* sass_code, const GpukcKernelResult* res, uint8_t* out_elf, size_t out_cap);
+
+#ifdef __cplusplus
+}
+#endif

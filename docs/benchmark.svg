@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 382" width="820" height="382" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif">
+<rect width="820" height="382" rx="12" fill="#0f172a"/>
+<text x="24" y="34" fill="#f8fafc" font-size="16" font-weight="700">End-to-End Bulk PTX Kernel Compilation Throughput (log scale, higher is better)</text>
+<text x="24" y="54" fill="#94a3b8" font-size="12">16,384 NVIDIA PTX kernels -> direct RDNA3 / NVIDIA SASS binary machine code (zero ptxas, zero driver JIT)</text>
+<line x1="333.0" y1="68" x2="333.0" y2="344" stroke="#1e293b" stroke-width="1"/>
+<text x="333.0" y="364" fill="#64748b" font-size="11" text-anchor="middle">100 k/s</text>
+<line x1="416.0" y1="68" x2="416.0" y2="344" stroke="#1e293b" stroke-width="1"/>
+<text x="416.0" y="364" fill="#64748b" font-size="11" text-anchor="middle">1k k/s</text>
+<line x1="499.0" y1="68" x2="499.0" y2="344" stroke="#1e293b" stroke-width="1"/>
+<text x="499.0" y="364" fill="#64748b" font-size="11" text-anchor="middle">10k k/s</text>
+<line x1="582.0" y1="68" x2="582.0" y2="344" stroke="#1e293b" stroke-width="1"/>
+<text x="582.0" y="364" fill="#64748b" font-size="11" text-anchor="middle">100k k/s</text>
+<line x1="665.0" y1="68" x2="665.0" y2="344" stroke="#1e293b" stroke-width="1"/>
+<text x="665.0" y="364" fill="#64748b" font-size="11" text-anchor="middle">1M k/s</text>
+<text x="263" y="91.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (RX 7900 XTX -> RDNA3)</text>
+<rect x="275" y="76.0" width="387.5" height="20" rx="4" fill="#22c55e"/>
+<text x="670.5" y="90.5" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">932,561 k/s</text>
+<text x="263" y="120.5" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (RX 7900 XTX -> SASS sm_89)</text>
+<rect x="275" y="105.5" width="385.0" height="20" rx="4" fill="#10b981"/>
+<text x="668.0" y="120.0" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">869,660 k/s</text>
+<text x="263" y="150.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (Host CPU 24T -> RDNA3)</text>
+<rect x="275" y="135.0" width="371.7" height="20" rx="4" fill="#38bdf8"/>
+<text x="654.7" y="149.5" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">601,460 k/s</text>
+<text x="263" y="179.5" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (RTX 4090 -> RDNA3)</text>
+<rect x="275" y="164.5" width="364.3" height="20" rx="4" fill="#3b82f6"/>
+<text x="647.3" y="179.0" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">489,812 k/s</text>
+<text x="263" y="209.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (RTX 4090 -> SASS sm_89)</text>
+<rect x="275" y="194.0" width="361.7" height="20" rx="4" fill="#6366f1"/>
+<text x="644.7" y="208.5" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">455,919 k/s</text>
+<text x="263" y="238.5" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">NVIDIA ptxas -O0 (24T CPU)</text>
+<rect x="275" y="223.5" width="128.2" height="20" rx="4" fill="#f59e0b"/>
+<text x="411.2" y="238.0" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">700 k/s</text>
+<text x="263" y="268.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">NVIDIA ptxas -O3 (24T CPU)</text>
+<rect x="275" y="253.0" width="126.2" height="20" rx="4" fill="#f97316"/>
+<text x="409.2" y="267.5" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">663 k/s</text>
+<text x="263" y="297.5" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">NVIDIA ptxas -O0 (1T CPU)</text>
+<rect x="275" y="282.5" width="46.2" height="20" rx="4" fill="#ef4444"/>
+<text x="329.2" y="297.0" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">72 k/s</text>
+<text x="263" y="327.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">NVIDIA ptxas -O3 (1T CPU)</text>
+<rect x="275" y="312.0" width="41.4" height="20" rx="4" fill="#dc2626"/>
+<text x="324.4" y="326.5" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">63 k/s</text>
+</svg>
