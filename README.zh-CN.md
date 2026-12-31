@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-基于 GPU 的批量 PTX 到原生指令集（ISA）内核编译器（约 3,550 行代码，Apache-2.0 协议，宿主程序零外部依赖）。可在 AMD（ROCm HIP）或 NVIDIA（CUDA）GPU 上并行将数千个 NVIDIA PTX 计算内核直接编译为**原生硬件二进制机器码**——支持 **NVIDIA Turing/Ampere/Ada SASS (`sm_75`/`sm_80`/`sm_86`/`sm_89`)** 动态 `.cubin` ELF 封装（零 `ptxas`、零驱动 JIT），以及 **AMD RDNA2/3/4 (`gfx1030`/`gfx1100`/`gfx1200`)** 动态 `.hsaco` ELF 封装——使同一份 NVIDIA PTX 内核无需修改即可在 NVIDIA 与 AMD GPU 上原生运行。
+基于 GPU 的批量 PTX 到原生指令集（ISA）内核编译器（约 4,500 行代码，Apache-2.0 协议，宿主程序零外部依赖）。可在 AMD（ROCm HIP）或 NVIDIA（CUDA）GPU 上并行将数千个 NVIDIA PTX 计算内核直接编译为**原生硬件二进制机器码**——支持 **NVIDIA Turing/Ampere/Ada SASS (`sm_75`/`sm_80`/`sm_86`/`sm_89`)** 动态 `.cubin` ELF 封装（零 `ptxas`、零驱动 JIT），以及 **AMD RDNA2/3/4 (`gfx1030`/`gfx1100`/`gfx1200`)** 动态 `.hsaco` ELF 封装——使同一份 NVIDIA PTX 内核无需修改即可在 NVIDIA 与 AMD GPU 上原生运行。
 
 ![端到端性能基准测试](docs/benchmark.svg)
 
@@ -54,9 +54,10 @@ make build/bench_sass_eff && ./build/bench_sass_eff                            #
 
 - **内置 PTX 计算内核测试集**（[`kernels/cu/`](kernels/cu/) -> [`kernels/ptx/`](kernels/ptx/)，由 `nvcc -O2 -ptx -arch=sm_89` 生成）：**16/16 全部通过** **AMD RX 7900 XTX**（`gfx1100` `.hsaco`）、**NVIDIA RTX 4090**（`sm_89` 原生 `.cubin`，零 `ptxas` / 零驱动 JIT）以及 **NVIDIA RTX 2070 SUPER**（`sm_75` 原生 `.cubin`，零 `ptxas` / 零驱动 JIT）实机数值校验。
   - `vec_add`, `saxpy`, `fma_chain`, `mandelbrot`, `branch_select`, `bitops_hash`, `atomic_hist`, `atomic_cas`, `shared_reduce`, `tiled_matmul`, `trig_math`, `warp_shfl`, `conv1d_2d_grid`, `prefix_scan`, `nbody_step`, `softmax_row`。
+- **NVIDIA `cuda-samples` 兼容性验证**：覆盖 69 个官方 [`NVIDIA/cuda-samples`](https://github.com/NVIDIA/cuda-samples) 项目，成功编译 **235/675** 个 `sm_89` 内核（**235/235** 通过 `nvdisasm -c` 校验）与 **236/675** 个 `rdna3` 内核；**31/31** 个 RTX 4090 实机差分执行测试（含 `BlackScholes`、`dct8x8`、`matrixMul`、`transpose`、`histogram256`、`scan`、`sortingNetworks`、`scalarProd`、`quasirandomGenerator`、`alignedTypes`、`vectorAdd` 等）结果与 `ptxas -O3` 完全一致，零静默错误编译。
 - **跨后端逐比特一致**：全部 **7 个目标架构**（`gfx1030`, `gfx1100`, `gfx1200`, `sm_75`, `sm_80`, `sm_86`, `sm_89`）x **16 个内核** 在 AMD GPU、NVIDIA GPU 与宿主 CPU 上编译输出完全逐比特一致。
-- **反汇编验证**：全部 7 个目标架构 **16/16** 反汇编零错误（`llvm-objdump -d` 验证 `gfx1030`/`gfx1100`/`gfx1200`，`nvdisasm -c` 验证 `sm_75`/`sm_80`/`sm_86`/`sm_89`，零非法指令、零 WAR 冒险）。
-- **显式错误返回**：遇到不支持的 PTX 指令、语法错误或缓冲区超限时显式返回错误码（`GPUKC_ERR_UNSUPPORTED_OP`、`GPUKC_ERR_PARSE`、`GPUKC_ERR_OUT_OF_SCRATCH`），绝不静默丢弃指令。
+- **差分模糊测试与反汇编验证**：**900/900** 个随机 PTX 模糊测试样本在 RX 7900 XTX 实机执行零偏差；全部 7 个目标架构 **16/16** 反汇编零错误（`llvm-objdump -d` 验证 `gfx1030`/`gfx1100`/`gfx1200`，`nvdisasm -c` 验证 `sm_75`/`sm_80`/`sm_86`/`sm_89`，零非法指令、零 WAR 冒险）。
+- **显式错误返回**：遇到不支持的 PTX 指令、修饰符、舍入模式、语法错误或缓冲区超限时显式返回错误码（`GPUKC_ERR_UNSUPPORTED_OP`、`GPUKC_ERR_PARSE`、`GPUKC_ERR_OUT_OF_SCRATCH`），绝不静默丢弃指令。
 
 ## 许可证
 

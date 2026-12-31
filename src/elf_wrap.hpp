@@ -52,15 +52,14 @@ static inline void put_sym(Buf& b, uint32_t name, uint8_t info, uint8_t other, u
     b.u32(name); b.u8(info); b.u8(other); b.u16(shndx); b.u64(val); b.u64(sz);
 }
 
-static inline uint32_t elf_sysv_hash(const char* s) {
-    uint32_t h = 0;
-    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
-        h = (h << 4) + *p;
-        uint32_t g = h & 0xF0000000u;
-        if (g) h ^= g >> 24;
-        h &= ~g;
-    }
-    return h;
+static inline void write_ehdr(Buf& elf, uint8_t abi, uint8_t abiv, uint16_t etype, uint16_t emach,
+                              uint64_t ph_off, uint64_t sh_off, uint32_t flags, uint16_t nph, uint16_t nsh, uint16_t shstrndx) {
+    const uint8_t ident[16] = {0x7F,'E','L','F', 2,1,1, abi, abiv, 0,0,0,0,0,0,0};
+    std::memcpy(elf.d.data(), ident, 16);
+    Buf eh;
+    eh.u16(etype); eh.u16(emach); eh.u32(1); eh.u64(0); eh.u64(ph_off); eh.u64(sh_off);
+    eh.u32(flags); eh.u16(64); eh.u16(56); eh.u16(nph); eh.u16(64); eh.u16(nsh); eh.u16(shstrndx);
+    std::memcpy(elf.d.data() + 16, eh.d.data(), eh.d.size());
 }
 
 static inline std::vector<uint8_t> build_hsaco(GpukcTargetKind target, const uint8_t* code, const GpukcKernelResult* res) {
@@ -82,46 +81,26 @@ static inline std::vector<uint8_t> build_hsaco(GpukcTargetKind target, const uin
     mp.mp_map(3);
     mp.mp_str("amdhsa.version"); mp.mp_arr(2); mp.mp_u32(1); mp.mp_u32(2);
     mp.mp_kv_str("amdhsa.target", TGT[target]);
-    mp.mp_str("amdhsa.kernels"); mp.mp_arr(1);
-    mp.mp_map(16);
-    mp.mp_kv_str(".name", ename);
-    mp.mp_kv_str(".symbol", kdname.c_str());
-    mp.mp_kv_u32(".kernarg_segment_size", ksz);
-    mp.mp_kv_u32(".kernarg_segment_align", 8);
-    mp.mp_kv_u32(".group_segment_fixed_size", lds);
-    mp.mp_kv_u32(".private_segment_fixed_size", 0);
-    mp.mp_kv_u32(".wavefront_size", 32);
-    mp.mp_kv_u32(".sgpr_count", 96);
-    mp.mp_kv_u32(".sgpr_spill_count", 0);
-    mp.mp_kv_u32(".vgpr_count", vg);
-    mp.mp_kv_u32(".vgpr_spill_count", 0);
-    mp.mp_kv_u32(".max_flat_workgroup_size", 1024);
-    mp.mp_kv_u32(".uniform_work_group_size", 1);
-    mp.mp_kv_u32(".workgroup_processor_mode", 1);
+    mp.mp_str("amdhsa.kernels"); mp.mp_arr(1); mp.mp_map(16);
+    mp.mp_kv_str(".name", ename); mp.mp_kv_str(".symbol", kdname.c_str());
+    struct KVu { const char* k; uint32_t v; };
+    const KVu kvs[12] = {
+        {".kernarg_segment_size", ksz}, {".kernarg_segment_align", 8}, {".group_segment_fixed_size", lds},
+        {".private_segment_fixed_size", 0}, {".wavefront_size", 32}, {".sgpr_count", 96},
+        {".sgpr_spill_count", 0}, {".vgpr_count", vg}, {".vgpr_spill_count", 0},
+        {".max_flat_workgroup_size", 1024}, {".uniform_work_group_size", 1}, {".workgroup_processor_mode", 1}
+    };
+    for (const auto& kv : kvs) mp.mp_kv_u32(kv.k, kv.v);
     mp.mp_kv_bool(".uses_dynamic_stack", false);
     uint32_t np = res ? res->num_params : 0u;
     mp.mp_str(".args"); mp.mp_arr(np + 6u);
-    for (uint32_t i = 0; i < np; ++i) {
-        mp.mp_map(3);
-        mp.mp_kv_u32(".offset", res->params[i].offset);
-        mp.mp_kv_u32(".size", res->params[i].size);
-        mp.mp_kv_str(".value_kind", "by_value");
-    }
-    struct HArg { uint32_t off, sz; const char* kind; };
-    const HArg ha[6] = {
-        {hbase + 0u,  4, "hidden_block_count_x"},
-        {hbase + 4u,  4, "hidden_block_count_y"},
-        {hbase + 8u,  4, "hidden_block_count_z"},
-        {hbase + 12u, 2, "hidden_group_size_x"},
-        {hbase + 14u, 2, "hidden_group_size_y"},
-        {hbase + 16u, 2, "hidden_group_size_z"},
+    auto mp_arg = [&](uint32_t off, uint32_t sz, const char* kind) {
+        mp.mp_map(3); mp.mp_kv_u32(".offset", off); mp.mp_kv_u32(".size", sz); mp.mp_kv_str(".value_kind", kind);
     };
-    for (int i = 0; i < 6; ++i) {
-        mp.mp_map(3);
-        mp.mp_kv_u32(".offset", ha[i].off);
-        mp.mp_kv_u32(".size", ha[i].sz);
-        mp.mp_kv_str(".value_kind", ha[i].kind);
-    }
+    for (uint32_t i = 0; i < np; ++i) mp_arg(res->params[i].offset, res->params[i].size, "by_value");
+    static constexpr const char* HAK[6] = {"hidden_block_count_x","hidden_block_count_y","hidden_block_count_z","hidden_group_size_x","hidden_group_size_y","hidden_group_size_z"};
+    static constexpr uint8_t HAO[6] = {0,4,8,12,14,16}, HAS[6] = {4,4,4,2,2,2};
+    for (int i = 0; i < 6; ++i) mp_arg(hbase + HAO[i], HAS[i], HAK[i]);
 
     Buf note;
     note.u32(7); note.u32(uint32_t(mp.d.size())); note.u32(32);
@@ -180,7 +159,7 @@ static inline std::vector<uint8_t> build_hsaco(GpukcTargetKind target, const uin
     elf.align(256);
     uint64_t text_off = elf.d.size();
     uint64_t text_vaddr = ((seg_r_end + 4095u) & ~4095ull) + (text_off & 4095ull);
-    elf.raw(code, csz);
+    if (code) elf.raw(code, csz); else elf.zpad(csz);
     uint32_t nop = (target == GPUKC_TARGET_RDNA2) ? 0xBF800000u : 0xBF9F0000u;
     for (uint32_t o = csz; o < cpad; o += 4) elf.u32(nop);
 
@@ -251,13 +230,7 @@ static inline std::vector<uint8_t> build_hsaco(GpukcTargetKind target, const uin
     put_phdr(ph, 4, 4, note_off, note_off,   note_off,   note_sz,  note_sz,  4);
     std::memcpy(elf.d.data() + ph_off, ph.d.data(), ph.d.size());
 
-    // Write ELF64 Header
-    const uint8_t ident[16] = {0x7F,'E','L','F', 2,1,1, 64, 4, 0,0,0,0,0,0,0};
-    std::memcpy(elf.d.data(), ident, 16);
-    Buf eh;
-    eh.u16(3); eh.u16(224); eh.u32(1); eh.u64(0); eh.u64(ph_off); eh.u64(sh_off);
-    eh.u32(MACH[target]); eh.u16(64); eh.u16(56); eh.u16(NPH); eh.u16(64); eh.u16(11); eh.u16(10);
-    std::memcpy(elf.d.data() + 16, eh.d.data(), eh.d.size());
+    write_ehdr(elf, 64, 4, 3, 224, ph_off, sh_off, MACH[target], NPH, 11, 10);
     return elf.d;
 }
 
@@ -275,11 +248,14 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
     uint32_t shbytes = res ? res->shared_bytes : 0u;
     uint32_t nbar = res ? res->num_barriers : 0u;
 
-    uint32_t last_exit = 0;
-    for (uint32_t off = 0; off + 16 <= csz; off += 16) {
-        uint64_t lo; std::memcpy(&lo, code + off, 8);
-        if ((lo & 0xFFFull) == 0x94Dull) last_exit = off;
+    std::vector<uint32_t> exits;
+    if (code) {
+        for (uint32_t off = 0; off + 16 <= csz; off += 16) {
+            uint64_t lo; std::memcpy(&lo, code + off, 8);
+            if ((lo & 0xFFFull) == 0x94Dull) exits.push_back(off);
+        }
     }
+    if (exits.empty()) exits.push_back(0);
 
     std::string s_info = std::string(".nv.info.") + ename;
     std::string s_c0   = std::string(".nv.constant0.") + ename;
@@ -354,7 +330,8 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
     kinfo.u8(3); kinfo.u8(0x1B); kinfo.u16(0x00FF);
     if (nbar) { kinfo.u8(2); kinfo.u8(0x4C); kinfo.u8(uint8_t(nbar)); kinfo.u8(0); }
     // EIATTR_EXIT_INSTR_OFFSETS
-    kinfo.u8(4); kinfo.u8(0x1C); kinfo.u16(4); kinfo.u32(last_exit);
+    kinfo.u8(4); kinfo.u8(0x1C); kinfo.u16(uint16_t(exits.size() * 4u));
+    for (uint32_t e : exits) kinfo.u32(e);
     // EIATTR_CRS_STACK_SIZE
     kinfo.u8(4); kinfo.u8(0x1E); kinfo.u16(4); kinfo.u32(0);
 
@@ -377,7 +354,7 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
     elf.zpad(c0_sz);
     elf.align(128);
     uint64_t txt_off = elf.d.size();
-    elf.raw(code, csz);
+    if (code) elf.raw(code, csz); else elf.zpad(csz);
     for (uint32_t o = csz; o < cpad; o += 16) {
         elf.u64(0x0000000000007918ull);
         elf.u64(0x000FC00000000000ull);
@@ -411,12 +388,7 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
     if (has_shm) put_phdr(elf, 1, 6, shm_off, 0, 0, 0, shbytes, 8);
     put_phdr(elf, 1, 5, ph_off, 0, 0, ph_sz, ph_sz, 8);
 
-    const uint8_t ident[16] = {0x7F,'E','L','F', 2,1,1, 0x41, 8, 0,0,0,0,0,0,0};
-    std::memcpy(elf.d.data(), ident, 16);
-    Buf eh;
-    eh.u16(2); eh.u16(190); eh.u32(1); eh.u64(0); eh.u64(ph_off); eh.u64(sh_off);
-    eh.u32(0x06000004u | (sm << 8)); eh.u16(64); eh.u16(56); eh.u16(nph); eh.u16(64); eh.u16(nsec); eh.u16(1);
-    std::memcpy(elf.d.data() + 16, eh.d.data(), eh.d.size());
+    write_ehdr(elf, 0x41, 8, 2, 190, ph_off, sh_off, 0x06000004u | (sm << 8), nph, nsec, 1);
     return elf.d;
 }
 

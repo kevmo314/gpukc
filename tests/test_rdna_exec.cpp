@@ -96,7 +96,7 @@ int main() {
         if (gpukc_compile_batch(cpu, GPUKC_TARGET_RDNA3, reinterpret_cast<const uint8_t*>(bad_ptx), j1.input_size, &j1, 1, out, 64, &r, nullptr) != GPUKC_OK ||
             r.status != GPUKC_ERR_UNSUPPORTED_OP ||
             gpukc_compile_batch(cpu, GPUKC_TARGET_RDNA3, reinterpret_cast<const uint8_t*>(syn_ptx), uint32_t(std::strlen(syn_ptx)), &j1, 1, out, 64, &r, nullptr) != GPUKC_ERR_INVALID_ARG) {
-            // Check parse error on valid-size job
+            std::fprintf(stderr, "FAIL: unsupported op / oversize job checks\n"); return 1;
         }
         GpukcKernelJob j2 = {0, uint32_t(std::strlen(syn_ptx))};
         if (gpukc_compile_batch(cpu, GPUKC_TARGET_RDNA3, reinterpret_cast<const uint8_t*>(syn_ptx), j2.input_size, &j2, 1, out, 64, &r, nullptr) != GPUKC_OK ||

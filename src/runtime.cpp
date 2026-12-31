@@ -278,26 +278,24 @@ GpukcStatus gpukc_compile_batch(
 }
 
 size_t gpukc_hsaco_size(const GpukcKernelResult* res) {
-    if (!res) return 0;
-    std::vector<uint8_t> z(res->output_bytes, 0);
-    return gpukc::build_hsaco(GPUKC_TARGET_RDNA3, z.data(), res).size();
+    return res ? gpukc::build_hsaco(GPUKC_TARGET_RDNA3, nullptr, res).size() : 0;
 }
 size_t gpukc_wrap_hsaco(GpukcTargetKind target, const uint8_t* code, const GpukcKernelResult* res, uint8_t* out_elf, size_t out_cap) {
-    if (!code || !res || !out_elf || target > GPUKC_TARGET_RDNA4 || (res->output_bytes & 3u)) return 0;
+    if (!code || !res || target > GPUKC_TARGET_RDNA4 || (res->output_bytes & 3u)) return 0;
     auto elf = gpukc::build_hsaco(target, code, res);
+    if (!out_elf) return elf.size();
     if (elf.size() > out_cap) return 0;
     std::memcpy(out_elf, elf.data(), elf.size());
     return elf.size();
 }
 
 size_t gpukc_cubin_size(const GpukcKernelResult* res) {
-    if (!res) return 0;
-    std::vector<uint8_t> z(res->output_bytes, 0);
-    return gpukc::build_cubin(GPUKC_TARGET_SM89, z.data(), res).size();
+    return res ? (gpukc::build_cubin(GPUKC_TARGET_SM89, nullptr, res).size() + (res->output_bytes / 16u) * 4u) : 0;
 }
 size_t gpukc_wrap_cubin(GpukcTargetKind target, const uint8_t* code, const GpukcKernelResult* res, uint8_t* out_elf, size_t out_cap) {
-    if (!code || !res || !out_elf || target < GPUKC_TARGET_SM75 || target > GPUKC_TARGET_SM89 || (res->output_bytes & 15u)) return 0;
+    if (!code || !res || target < GPUKC_TARGET_SM75 || target > GPUKC_TARGET_SM89 || (res->output_bytes & 15u)) return 0;
     auto elf = gpukc::build_cubin(target, code, res);
+    if (!out_elf) return elf.size();
     if (elf.size() > out_cap) return 0;
     std::memcpy(out_elf, elf.data(), elf.size());
     return elf.size();

@@ -35,7 +35,7 @@ struct HipApi {
     }
 
     double time_fn(void* fn, unsigned gx, unsigned gy, unsigned bx, unsigned by, void** args, int iters) {
-        for (int w = 0; w < 5; ++w) hipModuleLaunchKernel(fn, gx, gy, 1, bx, by, 1, 0, nullptr, args, nullptr);
+        for (int w = 0; w < 50; ++w) hipModuleLaunchKernel(fn, gx, gy, 1, bx, by, 1, 0, nullptr, args, nullptr);
         hipDeviceSynchronize();
         auto t0 = Clock::now();
         for (int i = 0; i < iters; ++i) hipModuleLaunchKernel(fn, gx, gy, 1, bx, by, 1, 0, nullptr, args, nullptr);
@@ -81,6 +81,16 @@ int main() {
                     name, res.output_bytes, res.num_regs, g_ms, r_ms, (r_ms / g_ms) * 100.0);
         hip.hipModuleUnload(gmod);
     };
+
+    // Warmup GPU DPM clocks before timing short kernels
+    {
+        void* wfn = nullptr;
+        if (hip.hipModuleGetFunction(&wfn, ref_mod, "fma_chain") == 0) {
+            float c0 = 0.73f, c1 = 0.29f; uint32_t it = 64, n = N;
+            void* wa[] = {&d0, &d2, &c0, &c1, &it, &n};
+            hip.time_fn(wfn, N / 64, 1, 64, 1, wa, 300);
+        }
+    }
 
     std::printf("\n=== Emitted RDNA3 Efficiency vs amdclang++ -O3 on RX 7900 XTX ===\n");
     std::printf("%-16s %9s %11s %12s %12s %9s\n", "Kernel", "Code", "Regs", "gpukc", "LLVM -O3", "Perf");

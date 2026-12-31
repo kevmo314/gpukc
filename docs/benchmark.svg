@@ -12,21 +12,21 @@
 <text x="582.0" y="364" fill="#64748b" font-size="11" text-anchor="middle">100k k/s</text>
 <line x1="665.0" y1="68" x2="665.0" y2="344" stroke="#1e293b" stroke-width="1"/>
 <text x="665.0" y="364" fill="#64748b" font-size="11" text-anchor="middle">1M k/s</text>
-<text x="263" y="91.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (RX 7900 XTX -> RDNA3)</text>
-<rect x="275" y="76.0" width="387.5" height="20" rx="4" fill="#22c55e"/>
-<text x="670.5" y="90.5" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">932,561 k/s</text>
-<text x="263" y="120.5" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (RX 7900 XTX -> SASS sm_89)</text>
-<rect x="275" y="105.5" width="385.0" height="20" rx="4" fill="#10b981"/>
-<text x="668.0" y="120.0" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">869,660 k/s</text>
-<text x="263" y="150.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (Host CPU 24T -> RDNA3)</text>
-<rect x="275" y="135.0" width="371.7" height="20" rx="4" fill="#38bdf8"/>
-<text x="654.7" y="149.5" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">601,460 k/s</text>
-<text x="263" y="179.5" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (RTX 4090 -> RDNA3)</text>
-<rect x="275" y="164.5" width="364.3" height="20" rx="4" fill="#3b82f6"/>
-<text x="647.3" y="179.0" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">489,812 k/s</text>
-<text x="263" y="209.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (RTX 4090 -> SASS sm_89)</text>
-<rect x="275" y="194.0" width="361.7" height="20" rx="4" fill="#6366f1"/>
-<text x="644.7" y="208.5" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">455,919 k/s</text>
+<text x="263" y="91.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (Host CPU 32T -> SASS sm_89)</text>
+<rect x="275" y="76.0" width="373.1" height="20" rx="4" fill="#38bdf8"/>
+<text x="656.1" y="90.5" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">625,296 k/s</text>
+<text x="263" y="120.5" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (RX 7900 XTX -> RDNA3)</text>
+<rect x="275" y="105.5" width="358.8" height="20" rx="4" fill="#22c55e"/>
+<text x="641.8" y="120.0" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">421,004 k/s</text>
+<text x="263" y="150.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (RX 7900 XTX -> SASS sm_89)</text>
+<rect x="275" y="135.0" width="358.0" height="20" rx="4" fill="#10b981"/>
+<text x="641.0" y="149.5" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">411,655 k/s</text>
+<text x="263" y="179.5" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (RTX 4090 -> SASS sm_89)</text>
+<rect x="275" y="164.5" width="350.3" height="20" rx="4" fill="#6366f1"/>
+<text x="633.3" y="179.0" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">332,267 k/s</text>
+<text x="263" y="209.0" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">gpukc (RTX 4090 -> RDNA3)</text>
+<rect x="275" y="194.0" width="344.3" height="20" rx="4" fill="#3b82f6"/>
+<text x="627.3" y="208.5" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">281,602 k/s</text>
 <text x="263" y="238.5" fill="#f8fafc" font-size="12" font-weight="600" text-anchor="end">NVIDIA ptxas -O0 (24T CPU)</text>
 <rect x="275" y="223.5" width="128.2" height="20" rx="4" fill="#f59e0b"/>
 <text x="411.2" y="238.0" fill="#e2e8f0" font-size="11.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-weight="600">700 k/s</text>
