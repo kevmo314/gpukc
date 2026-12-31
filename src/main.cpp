@@ -71,7 +71,7 @@ int main(int argc, char** argv) {
         file_off[i] = uint32_t(packed.size()); packed.insert(packed.end(), files[i].begin(), files[i].end());
     }
     uint32_t njobs = uint32_t(njobs_sz); std::vector<GpukcKernelJob> jobs(njobs);
-    for (uint32_t r = 0; r < repeat; ++r) for (size_t i = 0; i < inputs.size(); ++i) jobs[r * inputs.size() + i] = {file_off[i], uint32_t(files[i].size())};
+    for (uint32_t r = 0; r < repeat; ++r) for (size_t i = 0; i < inputs.size(); ++i) jobs[r * inputs.size() + i] = {file_off[i], uint32_t(files[i].size()), 0};
 
     std::vector<uint8_t> out(njobs_sz * avg_cap); std::vector<GpukcKernelResult> res(njobs); GpukcBatchStats st{};
     if (gpukc_compile_batch(ctx, target, packed.data(), packed.size(), jobs.data(), njobs, out.data(), out.size(), res.data(), &st) != GPUKC_OK) {

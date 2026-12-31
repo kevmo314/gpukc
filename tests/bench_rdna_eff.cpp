@@ -67,7 +67,7 @@ int main() {
         std::vector<uint8_t> ptx(size_t(f.tellg())); f.seekg(0);
         f.read(reinterpret_cast<char*>(ptx.data()), ptx.size());
         std::vector<uint8_t> out(16384);
-        GpukcKernelJob job = {0, uint32_t(ptx.size())}; GpukcKernelResult res{};
+        GpukcKernelJob job = {0, uint32_t(ptx.size()), 0}; GpukcKernelResult res{};
         gpukc_compile_batch(ctx, GPUKC_TARGET_RDNA3, ptx.data(), ptx.size(), &job, 1, out.data(), out.size(), &res, nullptr);
         std::vector<uint8_t> elf(gpukc_hsaco_size(&res));
         gpukc_wrap_hsaco(GPUKC_TARGET_RDNA3, out.data() + res.output_offset, &res, elf.data(), elf.size());

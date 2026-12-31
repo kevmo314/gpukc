@@ -8,32 +8,35 @@ struct RdnaEmitter {
     struct PendFmac { uint16_t s0; uint8_t d, s1; };
     struct DsPend { uint8_t vd, dn; };
     uint32_t* buf;
-    uint32_t  cap, len, arch, hidden_base, vcc_vid, r_pc, r_tidx, r_tidy, r_tidz;
+    uint32_t  cap, len, arch, hidden_base, vcc_vid, r_pc, r_tidx, r_tidy, r_tidz, delay_pos;
     uint16_t  v_age[256], vcc_age, valu_seq, valu_ready;
     uint64_t  vm_m[4], ds_m[4], tr_m[4];
     SLoad     sloads[16];
     PendFmac  pfmac[32];
     DsPend    ds_q[8];
-    uint8_t   vcc_src, nsload, s_cur, npfmac, nds_q; // vcc_src: 1=VALU, 2=SALU (RDNA4)
-    bool      ov, big_cfg, has_vm_p, has_ds_p, has_ds_st, has_tr_p, has_psg_p;
+    uint8_t   vcc_src, nsload, s_cur, npfmac, nds_q, delay_skip, delay_pack_off, vopd_off;
+    bool      ov, big_cfg, has_vm_p, has_ds_p, has_ds_st, has_tr_p, has_psg_p, bar_vscnt;
     GpukcStatus st;
 
     HD_FAST bool is_r2() const { return arch == GPUKC_TARGET_RDNA2; }
     HD_FAST bool is_r4() const { return arch == GPUKC_TARGET_RDNA4; }
     HD_FAST void w(uint32_t x) { if (len < cap) buf[len++] = x; else ov = true; }
     HD_FAST void w2(uint32_t a, uint32_t b) { w(a); w(b); }
+    HD_FAST void count_inst() { if (delay_pos != 0xFFFFFFFFu) { if (delay_skip < 6u) delay_skip++; else delay_pos = 0xFFFFFFFFu; } }
+    HD_FAST void break_delay() { delay_pos = 0xFFFFFFFFu; }
 
-    HD_FAST void s_wait_lgkm() { w(is_r4() ? 0xBFC70000u : (is_r2() ? 0xBF8CC07Fu : 0xBF89FC07u)); }
+    HD_FAST void s_wait_lgkm() { w(is_r4() ? 0xBFC70000u : (is_r2() ? 0xBF8CC07Fu : 0xBF89FC07u)); count_inst(); }
     HD_FAST void s_wait_ds(uint32_t rem = 0) {
         rem &= 0x3Fu;
         w(is_r4() ? (0xBFC60000u | rem) : (is_r2() ? (0xBF8CC07Fu | (rem << 8)) : (0xBF89FC07u | (rem << 4))));
+        count_inst();
     }
-    HD_FAST void s_wait_vm()   { w(is_r4() ? 0xBFC00000u : (is_r2() ? 0xBF8C3F70u : 0xBF8903F7u)); }
-    HD_FAST void s_wait_vs()   { w(is_r4() ? 0xBFC10000u : (is_r2() ? 0xBBFD0000u : 0xBC7C0000u)); }
-    HD_FAST void s_depctr()    { w(is_r2() ? 0xBFA30FFFu : 0xBF880FFFu); }
-    HD_FAST void s_barrier()   { if (is_r4()) w2(0xBE804EC1u, 0xBF94FFFFu); else w(is_r2() ? 0xBF8A0000u : 0xBFBD0000u); }
-    HD_FAST void s_gl0_inv()   { if (is_r4()) { w(0xEE0AC07Cu); w(0x00080000u); w(0u); } else w2(is_r2() ? 0xE1C40000u : 0xE0AC0000u, 0u); }
-    HD_FAST void s_endpgm()    { w(is_r2() ? 0xBF810000u : 0xBFB00000u); }
+    HD_FAST void s_wait_vm()   { w(is_r4() ? 0xBFC00000u : (is_r2() ? 0xBF8C3F70u : 0xBF8903F7u)); count_inst(); }
+    HD_FAST void s_wait_vs()   { w(is_r4() ? 0xBFC10000u : (is_r2() ? 0xBBFD0000u : 0xBC7C0000u)); count_inst(); }
+    HD_FAST void s_depctr()    { break_delay(); w(is_r2() ? 0xBFA30FFFu : 0xBF880FFFu); }
+    HD_FAST void s_barrier()   { break_delay(); if (is_r4()) w2(0xBE804EC1u, 0xBF94FFFFu); else w(is_r2() ? 0xBF8A0000u : 0xBFBD0000u); }
+    HD_FAST void s_gl0_inv()   { break_delay(); if (is_r4()) { w(0xEE0AC07Cu); w(0x00080000u); w(0u); } else w2(is_r2() ? 0xE1C40000u : 0xE0AC0000u, 0u); }
+    HD_FAST void s_endpgm()    { break_delay(); w(is_r2() ? 0xBF810000u : 0xBFB00000u); }
 
     HD_FAST void flush_vm() {
         if (!has_vm_p) return;
@@ -48,14 +51,7 @@ struct RdnaEmitter {
         nds_q = 0;
         has_ds_p = has_ds_st = false;
     }
-    HD_STAGE void flush_ds_for(uint32_t v) {
-        if (!has_ds_p) return;
-        if (has_ds_st || !nds_q) { flush_ds(); return; }
-        int32_t hit = -1;
-        for (int32_t i = int32_t(nds_q) - 1; i >= 0; --i) {
-            if (v >= ds_q[i].vd && v < uint32_t(ds_q[i].vd) + ds_q[i].dn) { hit = i; break; }
-        }
-        if (hit < 0) { flush_ds(); return; }
+    HD_STAGE void drain_ds(int32_t hit) {
         uint32_t rem = uint32_t(nds_q - 1u - uint32_t(hit));
         s_wait_ds(rem);
         for (uint32_t i = 0; i < rem; ++i) ds_q[i] = ds_q[uint32_t(hit) + 1u + i];
@@ -65,6 +61,14 @@ struct RdnaEmitter {
             for (uint32_t k = 0; k < ds_q[i].dn; ++k)
                 ds_m[(ds_q[i].vd + k) >> 6] |= (1ull << ((ds_q[i].vd + k) & 63u));
         has_ds_p = (nds_q > 0);
+    }
+    HD_STAGE void flush_ds_for(uint32_t v) {
+        if (!has_ds_p) return;
+        if (has_ds_st || !nds_q) { flush_ds(); return; }
+        int32_t hit = -1;
+        for (int32_t i = int32_t(nds_q) - 1; i >= 0; --i)
+            if (v >= ds_q[i].vd && v < uint32_t(ds_q[i].vd) + ds_q[i].dn) { hit = i; break; }
+        if (hit < 0) flush_ds(); else drain_ds(hit);
     }
     HD_FAST void flush_tr() {
         if (!has_tr_p) return;
@@ -85,6 +89,8 @@ struct RdnaEmitter {
             if (sl.kind == 1u) { v_mov_s(sl.vd, sl.sr); v_mov_s(sl.vh, sl.sr + 1u); }
             else if (sl.kind == 2u) { s_and_imm(sl.sr, sl.sr, 0xFFFFu); v_mov_s(sl.vd, sl.sr); }
             else if (sl.kind == 3u) { s_lshr_imm(sl.sr, sl.sr, 16u); v_mov_s(sl.vd, sl.sr); }
+            else if (sl.kind == 4u) { s_and_imm(sl.sr, sl.sr, 0xFFFFu); }
+            else if (sl.kind == 5u) { s_lshr_imm(sl.sr, sl.sr, 16u); }
             else v_mov_s(sl.vd, sl.sr);
         }
         nsload = 0; s_cur = 0;
@@ -109,20 +115,25 @@ struct RdnaEmitter {
         for (uint32_t i = 0; i < n; ++i) {
             if (used & (1u << i)) continue;
             const PendFmac& a = pfmac[i];
-            uint32_t match = 0xFFFFFFFFu;
+            uint32_t match = 0xFFFFFFFFu; bool swap_b = false;
             for (uint32_t j = i + 1u; j < n; ++j) {
                 if (used & (1u << j)) continue;
                 const PendFmac& b = pfmac[j];
-                if ((a.d & 1u) != (b.d & 1u) && pair_ok(a.s0, a.s1, b.s0, b.s1)) { match = j; break; }
+                if ((a.d & 1u) == (b.d & 1u)) continue;
+                if (pair_ok(a.s0, a.s1, b.s0, b.s1)) { match = j; break; }
+                if ((b.s0 & 0x100u) && pair_ok(a.s0, a.s1, 0x100u | b.s1, uint8_t(b.s0 & 0xFFu))) { match = j; swap_b = true; break; }
             }
             used |= (1u << i);
             if (match != 0xFFFFFFFFu) {
                 used |= (1u << match);
                 const PendFmac& b = pfmac[match];
-                chk_alu(a.s0, 0x100u | a.s1, 0x100u | a.d);
-                chk_alu(b.s0, 0x100u | b.s1, 0x100u | b.d);
+                uint16_t bs0 = swap_b ? uint16_t(0x100u | b.s1) : b.s0;
+                uint8_t  bs1 = swap_b ? uint8_t(b.s0 & 0xFFu) : b.s1;
+                uint32_t ss[6] = {a.s0, 0x100u | a.s1, 0x100u | a.d, bs0, 0x100u | bs1, 0x100u | b.d};
+                chk_alu_n(ss, 6);
                 w2(0xC8000000u | ((uint32_t(a.s1) & 0xFFu) << 9) | (uint32_t(a.s0) & 0x1FFu),
-                   ((uint32_t(a.d) & 0xFFu) << 24) | (((uint32_t(b.d) >> 1) & 0x7Fu) << 17) | ((uint32_t(b.s1) & 0xFFu) << 9) | (uint32_t(b.s0) & 0x1FFu));
+                   ((uint32_t(a.d) & 0xFFu) << 24) | (((uint32_t(b.d) >> 1) & 0x7Fu) << 17) | ((uint32_t(bs1) & 0xFFu) << 9) | (uint32_t(bs0) & 0x1FFu));
+                count_inst();
                 v_age[a.d] = valu_seq; v_age[b.d] = valu_seq; valu_seq++;
             } else {
                 vop2_s0(0x2Bu, a.d, a.s0, a.s1);
@@ -130,7 +141,7 @@ struct RdnaEmitter {
         }
     }
     HD_FAST void queue_fmac(uint32_t vd, uint32_t s0, uint32_t vs1) {
-        if (is_r2()) { vop2_s0(0x2Bu, vd, s0, vs1); return; }
+        if (is_r2() || vopd_off) { vop2_s0(0x2Bu, vd, s0, vs1); return; }
         bool conflict = (npfmac >= 32u);
         for (uint32_t i = 0; i < npfmac && !conflict; ++i) {
             const PendFmac& p = pfmac[i];
@@ -149,20 +160,50 @@ struct RdnaEmitter {
         if (has_tr_p && (tr_m[v >> 6] & bit)) flush_tr();
     }
 
-    HD_FAST void reset_alu() { valu_ready = uint16_t(valu_seq - 1u); vcc_src = 0; }
-    HD_FAST void wait_vcc_r4() { if (is_r4() && vcc_src) { w(vcc_src == 1 ? 0xBF88FFFDu : 0xBF88FFFEu); vcc_src = 0; } }
-    HD_STAGE void chk_alu(uint32_t s0, uint32_t s1 = 0, uint32_t s2 = 0) {
-        uint32_t ss[3] = {s0, s1, s2};
-        for (int i = 0; i < 3; ++i) if (ss[i] & 0x100u) chk_pend_v(ss[i] & 0xFFu);
-        if (s0 == 0x6Au || s1 == 0x6Au || s2 == 0x6Au) wait_vcc_r4();
+    HD_FAST void reset_alu() { valu_ready = uint16_t(valu_seq - 1u); vcc_src = 0; break_delay(); }
+    HD_FAST void wait_vcc_r4() { if (is_r4() && vcc_src) { break_delay(); w(vcc_src == 1 ? 0xBF88FFFDu : 0xBF88FFFEu); vcc_src = 0; } }
+    HD_STAGE void chk_alu_n(const uint32_t* ss, uint32_t n) {
+        bool rd_vcc = false;
+        int32_t ds_hit = -1;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (ss[i] & 0x100u) {
+                uint32_t v = ss[i] & 0xFFu;
+                uint64_t bit = 1ull << (v & 63u);
+                if (has_vm_p && (vm_m[v >> 6] & bit)) flush_vm();
+                if (has_tr_p && (tr_m[v >> 6] & bit)) flush_tr();
+                if (has_ds_p && (ds_m[v >> 6] & bit)) {
+                    if (has_ds_st || !nds_q) { flush_ds(); ds_hit = -1; }
+                    else {
+                        for (int32_t k = int32_t(nds_q) - 1; k >= 0; --k)
+                            if (v >= ds_q[k].vd && v < uint32_t(ds_q[k].vd) + ds_q[k].dn) { if (k > ds_hit) ds_hit = k; break; }
+                    }
+                }
+            }
+            if (ss[i] == 0x6Au) rd_vcc = true;
+        }
+        if (ds_hit >= 0) drain_ds(ds_hit);
+        if (rd_vcc) wait_vcc_r4();
         if (is_r2()) return;
         uint32_t d = 99;
-        for (int i = 0; i < 3; ++i) {
+        for (uint32_t i = 0; i < n; ++i) {
             uint32_t s = ss[i];
             uint16_t ag = (s & 0x100u) ? ((s & 0xFFu) < 256u ? v_age[s & 0xFFu] : 0u) : (s == 0x6Au ? vcc_age : 0u);
             if (ag > valu_ready) { uint32_t a = uint32_t(valu_seq - ag); if (a < d) d = a; }
         }
-        if (d >= 1u && d <= 2u) { w(0xBF870000u | d); valu_ready = uint16_t(valu_seq - d); }
+        if (d >= 1u && d <= 3u) {
+            if (!delay_pack_off && delay_pos != 0xFFFFFFFFu && delay_skip >= 1u && delay_skip <= 5u && !ov && delay_pos < cap) {
+                buf[delay_pos] |= (uint32_t(delay_skip) << 4) | (d << 7);
+                delay_pos = 0xFFFFFFFFu;
+            } else {
+                delay_pos = len; delay_skip = 0;
+                w(0xBF870000u | d);
+            }
+            valu_ready = uint16_t(valu_seq - d);
+        }
+    }
+    HD_FAST void chk_alu(uint32_t s0, uint32_t s1 = 0, uint32_t s2 = 0) {
+        uint32_t ss[3] = {s0, s1, s2};
+        chk_alu_n(ss, 3);
     }
     HD_FAST void wr_v(uint32_t vd, bool wr_vcc = false) {
         if (vd < 256u) { chk_pend_v(vd); v_age[vd] = valu_seq; }
@@ -184,31 +225,40 @@ struct RdnaEmitter {
     HD_FAST void s_load(uint32_t op, uint32_t sd, uint32_t sbase, uint32_t off) {
         w2(0xF4000000u | (op << (is_r4() ? 13u : 18u)) | ((sd & 0x7Fu) << 6) | ((sbase >> 1) & 0x3Fu),
            (is_r2() ? 0xFA000000u : 0xF8000000u) | (off & 0xFFFFFFu));
+        count_inst();
     }
-    HD_FAST void s_and_imm(uint32_t sd, uint32_t s0, uint32_t imm) { w2((is_r2() ? 0x8700FF00u : 0x8B00FF00u) | ((sd & 0x7Fu) << 16) | (s0 & 0x7Fu), imm); }
-    HD_FAST void s_lshl_imm(uint32_t sd, uint32_t s0, uint32_t sh) { w((is_r2() ? 0x8F000000u : 0x84000000u) | ((sd & 0x7Fu) << 16) | ((0x80u + sh) << 8) | (s0 & 0x7Fu)); }
-    HD_FAST void s_lshr_imm(uint32_t sd, uint32_t s0, uint32_t sh) { w((is_r2() ? 0x90000000u : 0x85000000u) | ((sd & 0x7Fu) << 16) | ((0x80u + sh) << 8) | (s0 & 0x7Fu)); }
-    HD_FAST void s_mul_s(uint32_t sd, uint32_t s0, uint32_t s1)    { w((is_r2() ? 0x93000000u : 0x96000000u) | ((sd & 0x7Fu) << 16) | ((s1 & 0x7Fu) << 8) | (s0 & 0x7Fu)); }
+    HD_FAST void s_and_imm(uint32_t sd, uint32_t s0, uint32_t imm) { w2((is_r2() ? 0x8700FF00u : 0x8B00FF00u) | ((sd & 0x7Fu) << 16) | (s0 & 0x7Fu), imm); count_inst(); }
+    HD_FAST void s_lshl_imm(uint32_t sd, uint32_t s0, uint32_t sh) { w((is_r2() ? 0x8F000000u : 0x84000000u) | ((sd & 0x7Fu) << 16) | ((0x80u + sh) << 8) | (s0 & 0x7Fu)); count_inst(); }
+    HD_FAST void s_lshr_imm(uint32_t sd, uint32_t s0, uint32_t sh) { w((is_r2() ? 0x90000000u : 0x85000000u) | ((sd & 0x7Fu) << 16) | ((0x80u + sh) << 8) | (s0 & 0x7Fu)); count_inst(); }
+    HD_FAST void s_mul_s(uint32_t sd, uint32_t s0, uint32_t s1)    { w((is_r2() ? 0x93000000u : 0x96000000u) | ((sd & 0x7Fu) << 16) | ((s1 & 0x7Fu) << 8) | (s0 & 0x7Fu)); count_inst(); }
     HD_FAST void s_mov_s(uint32_t sd, uint32_t s0) {
         if (s0 == 0x6Au) chk_alu(0x6Au);
         if (sd == 0x6Au) { vcc_age = 0; vcc_src = 2; }
-        w((is_r2() ? 0xBE800300u : 0xBE800000u) | ((sd & 0x7Fu) << 16) | (s0 & 0xFFu));
+        w((is_r2() ? 0xBE800300u : 0xBE800000u) | ((sd & 0x7Fu) << 16) | (s0 & 0xFFu)); count_inst();
     }
     HD_FAST void s_and_saveexec(uint32_t sd, uint32_t s0) {
         if (s0 == 0x6Au) chk_alu(0x6Au);
+        break_delay();
         w((is_r2() ? 0xBE802400u : 0xBE802000u) | ((sd & 0x7Fu) << 16) | (s0 & 0xFFu));
     }
     HD_FAST void sop2(uint32_t op, uint32_t sd, uint32_t a, uint32_t b) {
         if (a == 0x6Au || b == 0x6Au) chk_alu(0x6Au);
         if (sd == 0x6Au) { vcc_age = 0; vcc_src = 2; }
-        if (is_r2()) op = (op == 0x16u) ? 0x0Eu : (op == 0x18u ? 0x10u : (op == 0x22u ? 0x14u : op));
-        w(0x80000000u | (op << 23) | ((sd & 0x7Fu) << 16) | ((b & 0xFFu) << 8) | (a & 0xFFu));
+        if (is_r2()) op = (op == 0x16u) ? 0x0Eu : (op == 0x18u ? 0x10u : (op == 0x1Au ? 0x12u : (op == 0x22u ? 0x14u : op)));
+        w(0x80000000u | (op << 23) | ((sd & 0x7Fu) << 16) | ((b & 0xFFu) << 8) | (a & 0xFFu)); count_inst();
+    }
+    HD_FAST void sop2_imm(uint32_t op, uint32_t sd, uint32_t a, uint32_t imm) {
+        int32_t inl = inline_src(imm);
+        if (inl >= 0) { sop2(op, sd, a, uint32_t(inl)); return; }
+        if (is_r2()) op = (op == 0x16u) ? 0x0Eu : (op == 0x18u ? 0x10u : (op == 0x1Au ? 0x12u : (op == 0x22u ? 0x14u : op)));
+        w2(0x80000000u | (op << 23) | ((sd & 0x7Fu) << 16) | 0xFF00u | (a & 0xFFu), imm); count_inst();
     }
     HD_FAST void go(uint32_t b, uint32_t m) {
         if (big_cfg) { v_mov_imm(1, b); vop3(0x101, r_pc, 0x100u + r_pc, 0x101u, m == 0x7Eu ? 0x7Eu : m); }
         else sop2(0x18, 20 + b, 20 + b, m);
     }
     HD_FAST uint32_t s_br(uint32_t kind) {
+        break_delay();
         uint32_t op = (kind == 0) ? (is_r2() ? 0xBF850000u : 0xBFA20000u)
                     : (kind == 1) ? (is_r2() ? 0xBF880000u : 0xBFA50000u)
                     : (kind == 2) ? (is_r2() ? 0xBF890000u : 0xBFA60000u)
@@ -221,10 +271,10 @@ struct RdnaEmitter {
         chk_pend_v(vd);
         int32_t inl = inline_src(imm);
         if (inl >= 0) w(0x7E000200u | ((vd & 0xFFu) << 17) | uint32_t(inl)); else w2(0x7E0002FFu | ((vd & 0xFFu) << 17), imm);
-        wr_v(vd);
+        count_inst(); wr_v(vd);
     }
-    HD_FAST void v_mov_s(uint32_t vd, uint32_t s) { chk_alu(s); chk_pend_v(vd); w(0x7E000200u | ((vd & 0xFFu) << 17) | (s & 0x7Fu)); wr_v(vd); }
-    HD_FAST void vop1(uint32_t op, uint32_t vd, uint32_t vs) { chk_alu(0x100u | vs); chk_pend_v(vd); w(0x7E000100u | ((vd & 0xFFu) << 17) | ((op & 0xFFu) << 9) | (vs & 0xFFu)); wr_v(vd); }
+    HD_FAST void v_mov_s(uint32_t vd, uint32_t s) { chk_alu(s); chk_pend_v(vd); w(0x7E000200u | ((vd & 0xFFu) << 17) | (s & 0x7Fu)); count_inst(); wr_v(vd); }
+    HD_FAST void vop1(uint32_t op, uint32_t vd, uint32_t vs) { chk_alu(0x100u | vs); chk_pend_v(vd); w(0x7E000100u | ((vd & 0xFFu) << 17) | ((op & 0xFFu) << 9) | (vs & 0xFFu)); count_inst(); wr_v(vd); }
     HD_FAST void vop1_tr(uint32_t op, uint32_t vd, uint32_t vs) {
         vop1(op, vd, vs);
         if (vd < 256u) { tr_m[vd >> 6] |= (1ull << (vd & 63u)); has_tr_p = true; }
@@ -235,14 +285,14 @@ struct RdnaEmitter {
         return op;
     }
     HD_FAST void vop2_s0(uint32_t op, uint32_t vd, uint32_t src0, uint32_t vs1) {
-        chk_alu(src0, 0x100u | vs1); chk_pend_v(vd);
-        w((vop2_op(op) << 25) | ((vd & 0xFFu) << 17) | ((vs1 & 0xFFu) << 9) | (src0 & 0x1FFu)); wr_v(vd);
+        chk_alu(src0, 0x100u | vs1, op == 0x2Bu ? (0x100u | vd) : 0u); chk_pend_v(vd);
+        w((vop2_op(op) << 25) | ((vd & 0xFFu) << 17) | ((vs1 & 0xFFu) << 9) | (src0 & 0x1FFu)); count_inst(); wr_v(vd);
     }
     HD_FAST void vop2_lit(uint32_t op, uint32_t vd, uint32_t imm, uint32_t vs1) {
         int32_t inl = inline_src(imm);
         if (inl >= 0) { vop2_s0(op, vd, uint32_t(inl), vs1); return; }
-        chk_alu(0x100u | vs1); chk_pend_v(vd);
-        w2((vop2_op(op) << 25) | ((vd & 0xFFu) << 17) | ((vs1 & 0xFFu) << 9) | 0xFFu, imm); wr_v(vd);
+        chk_alu(0x100u | vs1, op == 0x2Bu ? (0x100u | vd) : 0u); chk_pend_v(vd);
+        w2((vop2_op(op) << 25) | ((vd & 0xFFu) << 17) | ((vs1 & 0xFFu) << 9) | 0xFFu, imm); count_inst(); wr_v(vd);
     }
     HD_FAST void vop2(uint32_t op, uint32_t vd, uint32_t vs0, uint32_t vs1) { vop2_s0(op, vd, 0x100u | (vs0 & 0xFFu), vs1); }
     HD_FAST void vop3(uint32_t op10, uint32_t vd, uint32_t s0, uint32_t s1, uint32_t s2 = 0, uint32_t sd = 0, uint32_t w1_hi = 0) {
@@ -255,11 +305,11 @@ struct RdnaEmitter {
             if (sd == 0x7Cu) sd = 0x7Du;
         } else if (is_r4() && (op10 == 0x327u || op10 == 0x328u)) {
             chk_alu(s0, s1); w((op10 == 0x327u ? 0x04000000u : 0x0C000000u) | ((vd & 0xFFu) << 17) | ((s1 & 0xFFu) << 9) | (s0 & 0x1FFu));
-            wr_v(vd); wr_v(vd + 1); return;
+            count_inst(); wr_v(vd); wr_v(vd + 1); return;
         }
         chk_alu(s0, s1, s2); chk_pend_v(vd);
         w2(0xD4000000u | (op10 << 16) | ((sd & 0x7Fu) << 8) | (vd & 0xFFu), w1_hi | ((s2 & 0x1FFu) << 18) | ((s1 & 0x1FFu) << 9) | (s0 & 0x1FFu));
-        wr_v(vd, sd == 0x6Au);
+        count_inst(); wr_v(vd, sd == 0x6Au);
     }
     HD_FAST void vcmp_s0(uint32_t op8, uint32_t src0, uint32_t vs1) {
         if (is_r2()) {
@@ -268,7 +318,17 @@ struct RdnaEmitter {
             else if (op8 >= 0x48u && op8 <= 0x4Fu) op8 = 0xC0u + (op8 - 0x48u);
         }
         chk_alu(src0, 0x100u | vs1);
-        w(0x7C000000u | ((op8 & 0xFFu) << 17) | ((vs1 & 0xFFu) << 9) | (src0 & 0x1FFu)); vcc_age = valu_seq++; vcc_src = 1;
+        w(0x7C000000u | ((op8 & 0xFFu) << 17) | ((vs1 & 0xFFu) << 9) | (src0 & 0x1FFu)); count_inst(); vcc_age = valu_seq++; vcc_src = 1;
+    }
+    HD_FAST void vcmpx_s0(uint32_t op8, uint32_t src0, uint32_t vs1) {
+        if (is_r2()) {
+            if (op8 >= 0x10u && op8 <= 0x1Fu) op8 = (op8 - 0x10u) | 0x10u;
+            else if (op8 >= 0x40u && op8 <= 0x47u) op8 = (0x80u + (op8 - 0x40u)) | 0x10u;
+            else if (op8 >= 0x48u && op8 <= 0x4Fu) op8 = (0xC0u + (op8 - 0x48u)) | 0x10u;
+        }
+        chk_alu(src0, 0x100u | vs1);
+        break_delay();
+        w((is_r2() ? 0x7C000000u : 0x7D000000u) | ((op8 & 0xFFu) << 17) | ((vs1 & 0xFFu) << 9) | (src0 & 0x1FFu));
     }
     HD_FAST void vcmp(uint32_t op8, uint32_t vs0, uint32_t vs1) { vcmp_s0(op8, 0x100u | (vs0 & 0xFFu), vs1); }
     HD_FAST void v_mov(uint32_t vd, uint32_t vs) { if (vd != vs) vop1(0x01, vd, vs); }
@@ -297,6 +357,7 @@ struct RdnaEmitter {
         for (uint32_t k = 0; k < dn; ++k) chk_pend_v(vd + k);
         if (nds_q >= 8u) flush_ds();
         w2(OP[wc] | (off & 0xFFFFu), ((vd & 0xFFu) << 24) | (va & 0xFFu));
+        count_inst();
         for (uint32_t k = 0; k < dn; ++k) ds_m[(vd + k) >> 6] |= (1ull << ((vd + k) & 63u));
         ds_q[nds_q++] = {uint8_t(vd), uint8_t(dn)};
         has_ds_p = true;
@@ -306,11 +367,13 @@ struct RdnaEmitter {
         bool b64 = (wc == 5u);
         chk_pend_v(va); chk_pend_v(vd); if (b64) chk_pend_v(vd + 1);
         w2(OP[wc] | (off & 0xFFFFu), ((vd & 0xFFu) << 8) | (va & 0xFFu));
+        count_inst();
         has_ds_st = true;
     }
     HD_FAST void ds_bpermute(uint32_t vd, uint32_t va, uint32_t vdata) {
         chk_alu(0x100u | va, 0x100u | vdata); chk_pend_v(vd);
         w2(0xDACC0000u, ((vd & 0xFFu) << 24) | ((vdata & 0xFFu) << 8) | (va & 0xFFu));
+        count_inst();
         s_wait_ds(); wr_v(vd);
     }
     HD_FAST void ds_rmw(uint32_t aop, uint32_t vd, uint32_t va, uint32_t vv, bool sgn) {
@@ -319,12 +382,14 @@ struct RdnaEmitter {
                      (aop == AT_MIN ? (sgn ? 0x94 : 0x9C) : (aop == AT_MAX ? (sgn ? 0x98 : 0xA0) : 0xB4)))));
         uint32_t d = vd ? vd : 1u;
         w2(0xD8000000u | (uint32_t(op) << 16), ((d & 0xFFu) << 24) | ((vv & 0xFFu) << 8) | (va & 0xFFu));
+        count_inst();
         s_wait_ds(); wr_v(d);
     }
     HD_FAST void ds_cmpxchg(uint32_t vd, uint32_t va, uint32_t vc, uint32_t vv) {
         chk_pend_v(va); chk_pend_v(vc); chk_pend_v(vv);
         uint32_t d = vd ? vd : 1u;
         w2(0xD8C00000u, ((d & 0xFFu) << 24) | ((vv & 0xFFu) << 16) | ((vc & 0xFFu) << 8) | (va & 0xFFu));
+        count_inst();
         s_wait_ds(); wr_v(d);
     }
 
@@ -337,6 +402,7 @@ struct RdnaEmitter {
             w2(op | (off & (is_r2() ? 0xFFFu : 0x1FFFu)),
                (is_st ? 0u : ((vd & 0xFFu) << 24)) | (is_r2() ? 0x007D0000u : 0x007C0000u) | ((is_st || is_at) ? ((vs & 0xFFu) << 8) : 0u) | (va & 0xFFu));
         }
+        count_inst();
     }
     HD_FAST void g_load(uint32_t vd, uint32_t va, uint32_t off = 0, uint32_t wc = 4u) {
         static constexpr uint32_t OP[3][7] = {
@@ -500,18 +566,14 @@ struct RdnaEmitter {
         vop2_s0(0x26, 1, 0x80u, vd); s_mov_s(0x6Au, 90); v_cndmask(vd, vd, 1);
     }
 
-    HD_FAST static bool clobbers_vcc(const Inst& in) {
-        if (in.pred_vid != 0xFFFFu) return true;
-        if (in.op == OP_SETP || in.op == OP_SELP || in.op == OP_BRA || in.op == OP_RET || in.op == OP_BAR || in.op == OP_SHFL || in.op == OP_BFE || in.op == OP_BFI) return true;
-        if ((in.op == OP_SHL || in.op == OP_SHR) && in.src[1].kind != OK_IMM32) return true;
-        if ((in.op == OP_ADD || in.op == OP_SUB) && PtxIr::is_64(in.ty) && !PtxIr::is_f(in.ty)) return true;
-        if ((in.op == OP_MUL || in.op == OP_MAD || in.op == OP_FMA) && !PtxIr::is_f(in.ty) && (in.sub == MUL_WIDE || in.sub == MUL_HI)) return true;
-        if (in.op == OP_DIV || in.op == OP_REM) return true;
-        if (in.op == OP_LD_GLOBAL || in.op == OP_ST_GLOBAL || in.op == OP_ATOM_GLOBAL) {
-            int32_t off = int32_t(in.src[0].lo);
-            if (off < 0 || off > 2040 || (in.op == OP_ATOM_GLOBAL && off != 0)) return true;
-        }
-        return false;
+    HD_FAST static uint32_t rdna_cc_op(uint32_t sub, bool flt, bool sgn, bool rev = false, bool inv = false) {
+        static constexpr uint8_t FC[14]  = {0x12,0x15,0x11,0x13,0x14,0x16, 0x1A,0x1D,0x19,0x1B,0x1C,0x1E, 0x17,0x18};
+        static constexpr uint8_t SC[6]   = {0x42,0x45,0x41,0x43,0x44,0x46};
+        static constexpr uint8_t UC[6]   = {0x4A,0x4D,0x49,0x4B,0x4C,0x4E};
+        static constexpr uint8_t REV[14] = {0,1,4,5,2,3, 6,7,10,11,8,9, 12,13};
+        uint32_t s = sub < 14u ? (rev ? REV[sub] : sub) : 0u;
+        uint32_t op = flt ? FC[s] : (sgn ? SC[s < 6u ? s : 0u] : UC[s < 6u ? s : 0u]);
+        return inv ? (op ^ (flt ? 0x0Fu : 0x07u)) : op;
     }
 
     HD_FAST void widen_to_64(uint32_t vd, uint32_t vh, uint8_t ty, bool dst64) {
@@ -529,7 +591,7 @@ struct RdnaEmitter {
         if (!can_batch) flush_sloads();
 
         uint32_t prev_vcc = vcc_vid;
-        if (clobbers_vcc(in)) vcc_vid = 0xFFFFu;
+        if (PtxIr::inst_clobbers_pred(in, false)) vcc_vid = 0xFFFFu;
 
         if (guarded) {
             if (in.pred_vid == prev_vcc) {
@@ -546,7 +608,16 @@ struct RdnaEmitter {
 
         switch (in.op) {
             case OP_MOV: {
-                if (in.dst.kind == OK_REG && ir.param_sg[in.dst.id]) break;
+                if (in.dst.kind == OK_REG && ir.param_sg[in.dst.id]) {
+                    if (in.src[0].kind == OK_SREG && in.src[0].id >= SR_NTID_X && in.src[0].id <= SR_NTID_Z) {
+                        uint32_t sr = in.src[0].id, sd = ir.param_sg[in.dst.id];
+                        if (nsload >= 16u) flush_sloads();
+                        s_load(0, sd, 0, hidden_base + (sr == SR_NTID_Z ? 16u : 12u));
+                        sloads[nsload++] = {uint8_t(sd), 0, 0, uint8_t(sr == SR_NTID_Y ? 5u : 4u)};
+                        has_psg_p = true;
+                    }
+                    break;
+                }
                 if (b64) { v_mov(vd, load_op(ir, in.src[0], 1)); v_mov(vh, load_op_hi(ir, in.src[0], 2)); }
                 else if (in.src[0].kind == OK_SREG) {
                     for (uint32_t k = 0; k < nsload; ++k) if (sloads[k].vd == vd || (sloads[k].kind == 1u && sloads[k].vh == vd)) { flush_sloads(); break; }
@@ -676,7 +747,12 @@ struct RdnaEmitter {
                 break;
             }
             case OP_ADD: case OP_SUB: {
-                if (b64) {
+                if (!b64 && !flt && in.dst.kind == OK_REG && ir.param_sg[in.dst.id]) {
+                    uint32_t sd = ir.param_sg[in.dst.id], s0 = ir.param_sg[in.src[0].id];
+                    uint32_t sop = (in.op == OP_ADD) ? 0x02u : 0x03u;
+                    if (in.src[1].kind == OK_REG) sop2(sop, sd, s0, ir.param_sg[in.src[1].id]);
+                    else                          sop2_imm(sop, sd, s0, in.src[1].lo);
+                } else if (b64) {
                     if (flt) {
                         v_mov(4, load_op(ir, in.src[0], 1)); v_mov(5, load_op_hi(ir, in.src[0], 2));
                         v_mov(6, load_op(ir, in.src[1], 1)); v_mov(7, load_op_hi(ir, in.src[1], 2));
@@ -794,6 +870,12 @@ struct RdnaEmitter {
                 } else if (b64) {
                     st = GPUKC_ERR_UNSUPPORTED_OP;
                 } else {
+                    if (in.src[0].kind == OK_REG && !in.src[0].neg && ir.param_sg[in.src[0].id] &&
+                        in.src[1].kind == OK_REG && !in.src[1].neg && ir.param_sg[in.src[1].id]) {
+                        s_mul_s(90, ir.param_sg[in.src[0].id], ir.param_sg[in.src[1].id]);
+                        vop2_s0(0x25u, vd, 90, load_op(ir, in.src[2], 1));
+                        break;
+                    }
                     uint32_t s0 = 0, s1 = 0;
                     if (try_s0(ir, in.src[1], s1)) vop3(0x32C, 6, 0x100u + load_op(ir, in.src[0], 1), s1);
                     else if (try_s0(ir, in.src[0], s0)) vop3(0x32C, 6, s0, 0x100u + load_op(ir, in.src[1], 2));
@@ -828,7 +910,12 @@ struct RdnaEmitter {
             }
             case OP_AND: case OP_OR: case OP_XOR: {
                 uint32_t bop = (in.op == OP_AND) ? 0x1Bu : (in.op == OP_OR ? 0x1Cu : 0x1Du);
-                if (b64) {
+                if (!b64 && in.ty != T_PRED && in.dst.kind == OK_REG && ir.param_sg[in.dst.id]) {
+                    uint32_t sd = ir.param_sg[in.dst.id], s0 = ir.param_sg[in.src[0].id];
+                    uint32_t sop = (in.op == OP_AND) ? 0x16u : (in.op == OP_OR ? 0x18u : 0x1Au);
+                    if (in.src[1].kind == OK_REG) sop2(sop, sd, s0, ir.param_sg[in.src[1].id]);
+                    else                          sop2_imm(sop, sd, s0, in.src[1].lo);
+                } else if (b64) {
                     uint32_t al = load_op(ir, in.src[0], 4), ah = load_op_hi(ir, in.src[0], 5);
                     uint32_t bl = load_op(ir, in.src[1], 6), bh = load_op_hi(ir, in.src[1], 7);
                     vop2(bop, vd, al, bl); vop2(bop, vh, ah, bh);
@@ -976,13 +1063,6 @@ struct RdnaEmitter {
             }
             case OP_SETP: {
                 if (b64 && flt) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
-                static constexpr uint8_t FC[14] = {0x12,0x15,0x11,0x13,0x14,0x16, 0x1A,0x1D,0x19,0x1B,0x1C,0x1E, 0x17,0x18};
-                static constexpr uint8_t SC[6]  = {0x42,0x45,0x41,0x43,0x44,0x46};
-                static constexpr uint8_t UC[6]  = {0x4A,0x4D,0x49,0x4B,0x4C,0x4E};
-                static constexpr uint8_t REV[14]= {0,1,4,5,2,3, 6,7,10,11,8,9, 12,13};
-                auto cc_op = [&](uint32_t sub) -> uint32_t {
-                    return flt ? FC[sub < 14 ? sub : 0] : (sgn ? SC[sub < 6 ? sub : 0] : UC[sub < 6 ? sub : 0]);
-                };
                 bool comb_vcc = (in.src_ty && in.nsrc >= 3 && in.src[2].kind == OK_REG && in.src[2].id == prev_vcc && !in.src[2].neg && !b64);
                 if (comb_vcc) s_mov_s(18, 0x6Au);
                 if (b64 && !flt) {
@@ -1000,9 +1080,9 @@ struct RdnaEmitter {
                     }
                 } else {
                     uint32_t inl = 0;
-                    if (try_s0(ir, in.src[0], inl)) vcmp_s0(cc_op(in.sub), inl, load_op(ir, in.src[1], 2));
-                    else if (try_s0(ir, in.src[1], inl)) vcmp_s0(cc_op(REV[in.sub < 14 ? in.sub : 0]), inl, load_op(ir, in.src[0], 1));
-                    else { uint32_t a = load_op(ir, in.src[0], 1), b = load_op(ir, in.src[1], 2); vcmp(cc_op(in.sub), a, b); }
+                    if (try_s0(ir, in.src[0], inl)) vcmp_s0(rdna_cc_op(in.sub, flt, sgn), inl, load_op(ir, in.src[1], 2));
+                    else if (try_s0(ir, in.src[1], inl)) vcmp_s0(rdna_cc_op(in.sub, flt, sgn, true), inl, load_op(ir, in.src[0], 1));
+                    else { uint32_t a = load_op(ir, in.src[0], 1), b = load_op(ir, in.src[1], 2); vcmp(rdna_cc_op(in.sub, flt, sgn), a, b); }
                 }
                 if (in.src_ty && in.nsrc >= 3) {
                     if (!comb_vcc) {
@@ -1012,7 +1092,7 @@ struct RdnaEmitter {
                     }
                     sop2(in.src_ty == 1 ? 0x16u : (in.src_ty == 2 ? 0x18u : 0x1Au), 0x6Au, 18, 0x6Au);
                 }
-                if (!guarded && ir.can_fuse_setp(ii, bb_end, clobbers_vcc)) vcc_vid = in.dst.id;
+                if (!guarded && ir.can_fuse_setp(ii, bb_end, false)) vcc_vid = in.dst.id;
                 else if (in.dst.kind == OK_REG) vop3(0x101, vd, 0x80u, 0x81u, 0x6Au);
                 break;
             }
@@ -1059,8 +1139,9 @@ struct RdnaEmitter {
                 break;
             }
             case OP_BAR:
-                flush_all(); s_wait_vs(); s_barrier(); reset_alu(); break;
+                flush_all(); if (bar_vscnt) s_wait_vs(); s_barrier(); if (bar_vscnt) s_gl0_inv(); reset_alu(); break;
             case OP_MEMBAR:
+                if (in.sub == 1u) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
                 flush_all(); s_wait_vs(); s_gl0_inv(); break;
             case OP_BRA: {
                 flush_all();
@@ -1099,13 +1180,17 @@ struct RdnaEmitter {
     }
 
     HD_STAGE GpukcStatus emit(PtxIr& ir, uint32_t target_arch, uint8_t* out_bytes, uint32_t out_cap_bytes, uint32_t& out_len_bytes) {
-        ir.opt_pipeline_loops(4u);
+        ir.opt_pipeline_loops(4u, true);
         buf = reinterpret_cast<uint32_t*>(out_bytes);
         cap = out_cap_bytes >> 2; len = 0; ov = false; st = GPUKC_OK; arch = target_arch;
         hidden_base = (ir.param_bytes + 7u) & ~7u;
         vcc_vid = 0xFFFFu; big_cfg = (ir.nbb > 64u);
         has_vm_p = has_ds_p = has_ds_st = has_tr_p = has_psg_p = false;
+        bar_vscnt = ir.bar_needs_vscnt();
         nsload = s_cur = npfmac = nds_q = 0;
+        delay_pos = 0xFFFFFFFFu; delay_skip = 0;
+        delay_pack_off = uint8_t((ir.tune_flags >> 8) & 1u);
+        vopd_off = uint8_t((ir.tune_flags >> 12) & 1u);
         for (uint32_t i = 0; i < 4u; ++i) vm_m[i] = ds_m[i] = tr_m[i] = 0;
         for (uint32_t i = 0; i < 256u; ++i) v_age[i] = 0;
         valu_seq = 1; valu_ready = 0; vcc_age = 0; vcc_src = 0;
@@ -1117,7 +1202,7 @@ struct RdnaEmitter {
         if (ir.uses_tid & 4u) r_tidz = next_r++;
         uint8_t tid_r[3] = {uint8_t(r_tidx), uint8_t(r_tidy), uint8_t(r_tidz)};
         uint8_t cta_sg[3] = {uint8_t(is_r4() ? 0u : 2u), uint8_t(is_r4() ? 0u : 3u), uint8_t(is_r4() ? 0u : 4u)};
-        if (!ir.alloc_regs(next_r, 248, !big_cfg, false, tid_r, cta_sg, clobbers_vcc)) return GPUKC_ERR_OUT_OF_SCRATCH;
+        if (!ir.alloc_regs(next_r, 248, !big_cfg, false, tid_r, cta_sg, true)) return GPUKC_ERR_OUT_OF_SCRATCH;
 
         // Prologue: unpack workitem IDs into preserved VGPRs so v0..v7 are 100% free scratch
         if (is_r2()) {
@@ -1127,7 +1212,7 @@ struct RdnaEmitter {
         } else {
             if (r_tidz) vop3(0x210, r_tidz, 0x100u, 0x94u, 0x8Au);
             if (r_tidy) vop3(0x210, r_tidy, 0x100u, 0x8Au, 0x8Au);
-            if (r_tidx) { w2((0x1Bu << 25) | ((r_tidx & 0xFFu) << 17) | 0xFFu, 0x3FFu); wr_v(r_tidx); }
+            if (r_tidx) { w2((0x1Bu << 25) | ((r_tidx & 0xFFu) << 17) | 0xFFu, 0x3FFu); count_inst(); wr_v(r_tidx); }
         }
 
         if (ir.nbb == 1) {
@@ -1177,10 +1262,34 @@ struct RdnaEmitter {
                         uint32_t lb = ir.rpo[li];
                         uint32_t ps = ir.bb_start[lb], pe = ir.bb_end[lb];
                         uint32_t last = (pe > ps && (ir.inst[pe - 1].op == OP_BRA || ir.inst[pe - 1].op == OP_RET)) ? pe - 1 : pe;
+                        // Fuse single-use 32-bit OP_SETP + simple-loop @p BRA into direct v_cmpx (updates exec_lo directly!)
+                        uint32_t cmpx_i = 0xFFFFFFFFu;
+                        if (last < pe && ir.inst[last].op == OP_BRA && ir.inst[last].pred_vid != 0xFFFFu &&
+                            last > ps && ir.inst[last - 1u].op == OP_SETP) {
+                            const Inst& sp = ir.inst[last - 1u];
+                            uint16_t pv = ir.inst[last].pred_vid;
+                            if (sp.pred_vid == 0xFFFFu && sp.src_ty == 0 && !PtxIr::is_64(sp.ty) &&
+                                sp.dst.kind == OK_REG && sp.dst.id == pv && ir.def_cnt[pv] == 1u && ir.use_cnt[pv] == 1u)
+                                cmpx_i = last - 1u;
+                        }
                         for (uint32_t i = ps; i < last && st == GPUKC_OK; ++i)
-                            emit_inst(ir, i, pe);
+                            if (i != cmpx_i) emit_inst(ir, i, pe);
                         flush_all();
-                        if (last < pe) {
+                        if (cmpx_i != 0xFFFFFFFFu) {
+                            const Inst& sp = ir.inst[cmpx_i];
+                            const Inst& t = ir.inst[last];
+                            uint32_t tb = t.pred_inv ? (lb + 1u) : t.src[0].id;
+                            uint32_t fb = t.pred_inv ? t.src[0].id : (lb + 1u);
+                            bool flt = PtxIr::is_f(sp.ty), sgn = PtxIr::is_sgn(sp.ty), inv_cc = (tb == sl_m);
+                            uint32_t inl = 0;
+                            if (try_s0(ir, sp.src[0], inl))      vcmpx_s0(rdna_cc_op(sp.sub, flt, sgn, false, inv_cc), inl, load_op(ir, sp.src[1], 2));
+                            else if (try_s0(ir, sp.src[1], inl)) vcmpx_s0(rdna_cc_op(sp.sub, flt, sgn, true,  inv_cc), inl, load_op(ir, sp.src[0], 1));
+                            else { uint32_t a = load_op(ir, sp.src[0], 1), b2 = load_op(ir, sp.src[1], 2); vcmpx_s0(rdna_cc_op(sp.sub, flt, sgn, false, inv_cc), 0x100u | a, b2); }
+                            vcc_vid = 0xFFFFu;
+                            uint32_t stay = inv_cc ? fb : tb;
+                            if (stay == b) patch_br(s_br(2), hdr_pos);
+                            else if (n_exit < 16u) br_exit[n_exit++] = s_br(1);
+                        } else if (last < pe) {
                             const Inst& t = ir.inst[last];
                             if (t.op == OP_BRA && t.pred_vid == 0xFFFFu) {
                                 if (t.src[0].id == b) patch_br(s_br(2), hdr_pos);

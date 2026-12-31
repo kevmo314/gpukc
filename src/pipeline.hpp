@@ -17,7 +17,7 @@ struct Scratch {
         mem_zero(&res, sizeof(res));
         if (!job.input_size) { res.status = GPUKC_ERR_INVALID_ARG; return GPUKC_ERR_INVALID_ARG; }
 
-        GpukcStatus st = ir.parse(in_buf + job.input_offset, job.input_size);
+        GpukcStatus st = ir.parse(in_buf + job.input_offset, job.input_size, target, job.tune_flags);
         if (st != GPUKC_OK) { res.status = st; res.error_detail = ir.err_det; return st; }
 
         uint32_t out_len = 0, final_off = 0;

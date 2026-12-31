@@ -31,7 +31,16 @@ typedef enum {
 
 #define GPUKC_MAX_PARAMS 32
 
-typedef struct { uint32_t input_offset, input_size; } GpukcKernelJob;
+// tune_flags (0 = default; SIMT sweep knob bitfield):
+//   [1:0]  sched mode (0=def, 1=load-boost, 2=no-param-boost, 3=off)
+//   [3:2]  inflight load throttle level (0..3)
+//   [6:4]  unroll factor override (0=def, 1=1x, 2=2x, 3=4x, 4=8x)
+//   [8:7]  SASS yield threshold (0..3); bit 8: RDNA delay-pack off
+//   [10:9] reg policy (0=def, 1=no-bank/pingpong, 2=no-coal, 3=force-coal)
+//   [11]   flip terminator-predicate pinning
+//   [12]   disable VOPD (RDNA) / reuse bits (SASS)
+//   [13]   conservative WGMMA stall (SASS)
+typedef struct { uint32_t input_offset, input_size, tune_flags; } GpukcKernelJob;
 
 typedef struct { uint16_t offset, size; uint8_t is_ptr, pad; } GpukcParamInfo;
 

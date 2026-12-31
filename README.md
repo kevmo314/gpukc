@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-GPU-accelerated bulk PTX-to-native-ISA kernel compiler (~5,100 LOC, Apache-2.0, zero external host dependencies). Compiles thousands of NVIDIA PTX compute kernels in parallel on AMD (ROCm HIP) or NVIDIA (CUDA) GPUs directly to **native binary hardware machine code** — **NVIDIA Turing/Ampere/Ada/Hopper SASS (`sm_75`/`sm_80`/`sm_86`/`sm_89`/`sm_90`)** with dynamic `.cubin` ELF wrappers (zero `ptxas`, zero driver JIT), or **AMD RDNA2/3/4 (`gfx1030`/`gfx1100`/`gfx1200`)** with dynamic `.hsaco` ELF wrappers — running unmodified NVIDIA PTX kernels natively on both NVIDIA and AMD GPUs.
+GPU-accelerated bulk PTX-to-native-ISA kernel compiler (~5,800 LOC, Apache-2.0, zero external host dependencies). Compiles thousands of NVIDIA PTX compute kernels (or SIMT-coherent `tune_flags` parameter sweeps) in parallel on AMD (ROCm HIP) or NVIDIA (CUDA) GPUs directly to **native binary hardware machine code** — **NVIDIA Turing/Ampere/Ada/Hopper SASS (`sm_75`/`sm_80`/`sm_86`/`sm_89`/`sm_90`)** with dynamic `.cubin` ELF wrappers (zero `ptxas`, zero driver JIT), or **AMD RDNA2/3/4 (`gfx1030`/`gfx1100`/`gfx1200`)** with dynamic `.hsaco` ELF wrappers — running unmodified NVIDIA PTX kernels natively on both NVIDIA and AMD GPUs.
 
 ![End-to-End Benchmark](docs/benchmark.svg)
 
@@ -47,7 +47,7 @@ make build/bench_sass_eff && ./build/bench_sass_eff                            #
 
 ## Emitted ISA Performance
 
-Execution speed of `gpukc`-emitted native machine code relative to `amdclang++ -O3` (RDNA3 on RX 7900 XTX) and `ptxas -O3` (SASS `sm_89` on RTX 4090) — higher is better, 100% = parity:
+Execution speed of `gpukc`-emitted native machine code relative to `amdclang++ -O3` (RDNA3) and `ptxas -O3` (SASS `sm_89` / `sm_90`) — higher is better, 100% = parity:
 
 ![Emitted ISA Performance (higher is better)](docs/efficiency.svg)
 
@@ -57,7 +57,7 @@ Execution speed of `gpukc`-emitted native machine code relative to `amdclang++ -
   - `vec_add`, `saxpy`, `fma_chain`, `mandelbrot`, `branch_select`, `bitops_hash`, `atomic_hist`, `atomic_cas`, `shared_reduce`, `tiled_matmul`, `trig_math`, `warp_shfl`, `conv1d_2d_grid`, `prefix_scan`, `nbody_step`, `softmax_row`.
 - **NVIDIA `cuda-samples` integration**: Compiled **235/675** `sm_89` kernels (**235/235** `nvdisasm -c` clean) and **236/675** `rdna3` kernels across 69 official [`NVIDIA/cuda-samples`](https://github.com/NVIDIA/cuda-samples) projects; **31/31** live RTX 4090 differential execution tests (`BlackScholes`, `dct8x8`, `matrixMul`, `transpose`, `histogram256`, `scan`, `sortingNetworks`, `scalarProd`, `quasirandomGenerator`, `alignedTypes`, `vectorAdd`, etc.) matched `ptxas -O3` reference outputs with zero silent miscompiles.
 - **Bit-exact cross-backend compilation**: **8/8 targets** (`gfx1030`, `gfx1100`, `gfx1200`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90`) x **16 kernels** compile bit-identical on AMD GPU, NVIDIA GPU, and Host CPU.
-- **Differential fuzzing & disassembly**: **900/900** randomized PTX fuzzing seeds passed on live RX 7900 XTX with zero mismatches; **16/16** clean disassembly across all 8 targets (`llvm-objdump -d` on `gfx1030`/`gfx1100`/`gfx1200` and `nvdisasm -c` on `sm_75`/`sm_80`/`sm_86`/`sm_89`/`sm_90`, zero invalid instructions and zero WAR hazards).
+- **Differential fuzzing & disassembly**: **1,797/1,797** randomized PTX fuzzing runs (599 structured programs × 3 `tune_flags` configurations) passed live on RX 7900 XTX with zero mismatches, plus multi-CU `bar.sync` coherency and scratch-reuse regressions; **16/16** clean disassembly across all 8 targets (`llvm-objdump -d` on `gfx1030`/`gfx1100`/`gfx1200` and `nvdisasm -c` on `sm_75`/`sm_80`/`sm_86`/`sm_89`/`sm_90`, zero invalid instructions and zero WAR hazards).
 - **Explicit error handling**: Unsupported PTX instructions, modifiers, rounding modes, parse errors, or scratch overflow return explicit error codes (`GPUKC_ERR_UNSUPPORTED_OP`, `GPUKC_ERR_PARSE`, `GPUKC_ERR_OUT_OF_SCRATCH`) rather than silently dropping instructions.
 
 ## License

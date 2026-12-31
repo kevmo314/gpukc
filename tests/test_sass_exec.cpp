@@ -122,7 +122,7 @@ int main() {
         fs::path p = fs::path("kernels/ptx") / (cases[i].name + ".ptx");
         if (!read_file(p, ptx)) { std::fprintf(stderr, "Missing %s\n", p.c_str()); return 1; }
         while (packed.size() & 3u) packed.push_back(0);
-        jobs[i] = {uint32_t(packed.size()), uint32_t(ptx.size())};
+        jobs[i] = {uint32_t(packed.size()), uint32_t(ptx.size()), 0};
         packed.insert(packed.end(), ptx.begin(), ptx.end());
     }
 
@@ -141,7 +141,24 @@ int main() {
         }
     }
     if (fails) return 1;
-    std::printf("[PASS] 5/5 SASS targets (sm_75/80/86/89/90) x %zu PTX kernels compiled bit-exact on %s\n", cases.size(), cuda ? "CUDA GPU == CPU" : "CPU");
+    // Verify non-zero SIMT tune_flags bit-exact GPU == CPU on sm_89 and sm_90
+    for (GpukcTargetKind t : {GPUKC_TARGET_SM89, GPUKC_TARGET_SM90}) {
+        const uint32_t tf_list[4] = {0x10u, 0x20u, 0x100u, 0x1000u};
+        std::vector<GpukcKernelJob> tj;
+        for (uint32_t tf : tf_list) for (auto j : jobs) { j.tune_flags = tf; tj.push_back(j); }
+        std::vector<uint8_t> oc(tj.size() * 16384), og(tj.size() * 16384);
+        std::vector<GpukcKernelResult> rc(tj.size()), rg(tj.size());
+        if (gpukc_compile_batch(cpu, t, packed.data(), packed.size(), tj.data(), tj.size(), oc.data(), oc.size(), rc.data(), nullptr) != GPUKC_OK) return 1;
+        if (cuda && gpukc_compile_batch(cuda, t, packed.data(), packed.size(), tj.data(), tj.size(), og.data(), og.size(), rg.data(), nullptr) != GPUKC_OK) return 1;
+        for (size_t i = 0; i < tj.size(); ++i) {
+            if (rc[i].status != GPUKC_OK) { std::fprintf(stderr, "[FAIL] target=%d tune=0x%x job %zu st=%u\n", int(t), tj[i].tune_flags, i, rc[i].status); fails++; }
+            else if (cuda && (rc[i].output_bytes != rg[i].output_bytes || std::memcmp(oc.data() + rc[i].output_offset, og.data() + rg[i].output_offset, rc[i].output_bytes) != 0)) {
+                std::fprintf(stderr, "[FAIL] target=%d tune=0x%x job %zu GPU!=CPU\n", int(t), tj[i].tune_flags, i); fails++;
+            }
+        }
+    }
+    if (fails) return 1;
+    std::printf("[PASS] 5/5 SASS targets (sm_75/80/86/89/90) x %zu PTX kernels + SIMT tune_flags bit-exact on %s\n", cases.size(), cuda ? "CUDA GPU == CPU" : "CPU");
 
     CudaApi cu;
     if (cu.init()) {

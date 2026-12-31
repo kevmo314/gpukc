@@ -76,9 +76,9 @@ struct PtxIr {
     uint32_t    tlen, pos, line, err_det;
 
     char           entry_name[64];
-    uint8_t        num_params, nshared, ngrp, has_backedge, has_barrier, uses_tid, nwg_grp, has_wgmma;
+    uint8_t        num_params, nshared, ngrp, has_backedge, has_barrier, uses_tid, nwg_grp, has_wgmma, target_arch;
     uint16_t       param_bytes, nvreg, nlabel, nbb, ninst, rpo_n;
-    uint32_t       shared_bytes, num_barriers, max_reg;
+    uint32_t       shared_bytes, num_barriers, max_reg, tune_flags;
     uint16_t       wg_grp[4][32];
     GpukcParamInfo params[GPUKC_MAX_PARAMS];
     uint32_t       param_noff[GPUKC_MAX_PARAMS], param_nlen[GPUKC_MAX_PARAMS];
@@ -111,7 +111,8 @@ struct PtxIr {
         };
         struct {
             uint16_t a_qlead[MAX_VREGS], a_qidx[MAX_VREGS], a_qmem[64][4];
-            uint16_t a_peer[MAX_VREGS], a_ord[MAX_VREGS], a_rend[256];
+            uint16_t a_peer[MAX_VREGS], a_peer2[MAX_VREGS], a_coal[MAX_VREGS], a_ord[MAX_VREGS], a_rend[256];
+            uint8_t  a_qw[64];
         };
     };
 
@@ -137,7 +138,52 @@ struct PtxIr {
         if (v < 2u || (v & (v - 1u)) != 0 || (sgn && v == 0x80000000u)) return -1;
         return int32_t(ctz64(v));
     }
-    HD_FAST bool can_fuse_setp(uint32_t ii, uint32_t bb_e, bool (*clobbers)(const Inst&)) const {
+    HD_FAST static bool inst_clobbers_pred(const Inst& in, bool is_sass) {
+        if (in.pred_vid != 0xFFFFu) return true;
+        if (in.op == OP_SETP || in.op == OP_SELP || in.op == OP_BRA || in.op == OP_RET || in.op == OP_BAR || in.op == OP_SHFL || in.op == OP_BFE || in.op == OP_BFI) return true;
+        if ((in.op == OP_SHL || in.op == OP_SHR) && in.src[1].kind != OK_IMM32) return true;
+        if ((in.op == OP_ADD || in.op == OP_SUB) && is_64(in.ty) && !is_f(in.ty)) return true;
+        if ((in.op == OP_MAD || in.op == OP_FMA || (!is_sass && in.op == OP_MUL)) && !is_f(in.ty) &&
+            (in.sub == MUL_WIDE || (!is_sass && in.sub == MUL_HI))) return true;
+        if ((in.op == OP_DIV || in.op == OP_REM) && (!is_f(in.ty) || !is_sass)) return true;
+        if (in.op == OP_LD_GLOBAL || in.op == OP_ST_GLOBAL || in.op == OP_ATOM_GLOBAL) {
+            int32_t off = int32_t(in.src[0].lo);
+            if (is_sass ? (off < -0x7FFFFF || off > 0x7FFFFF || (in.op == OP_ATOM_GLOBAL && off != 0))
+                        : (off < 0 || off > 2040 || (in.op == OP_ATOM_GLOBAL && off != 0))) return true;
+        }
+        return false;
+    }
+    HD_FAST static bool is_pure_alu_op(uint8_t op) {
+        return op == OP_FMA || op == OP_MAD || op == OP_MUL || op == OP_ADD || op == OP_SUB ||
+               op == OP_AND || op == OP_OR || op == OP_XOR || op == OP_NOT || op == OP_SHL || op == OP_SHR ||
+               op == OP_MIN || op == OP_MAX || op == OP_ABS || op == OP_NEG || op == OP_MOV || op == OP_CVT || op == OP_SELP;
+    }
+    HD_FAST uint32_t unroll_override(uint32_t def_u) const {
+        uint32_t k = (tune_flags >> 4) & 7u;
+        if (k == 1u) return 1u;
+        if (k == 2u) return 2u;
+        if (k == 3u) return 4u;
+        if (k == 4u) return 8u;
+        return def_u;
+    }
+    HD_FAST uint16_t alloc_vreg(uint8_t ty) {
+        uint16_t v = nvreg++;
+        vty[v] = ty; param_cb[v] = 0; param_sg[v] = 0;
+        return v;
+    }
+    HD_FAST static bool sass_can_native_pred(const Inst& in) {
+        switch (in.op) {
+            case OP_MOV: case OP_CVTA_GLOBAL: case OP_CVTA_SHARED:
+            case OP_ADD: case OP_SUB: case OP_MUL: case OP_MAD: case OP_FMA:
+            case OP_AND: case OP_OR: case OP_XOR: case OP_NOT:
+            case OP_MIN: case OP_MAX: case OP_ABS: case OP_NEG:
+            case OP_LD_GLOBAL: case OP_ST_GLOBAL: case OP_LD_SHARED: case OP_ST_SHARED:
+                return true;
+            case OP_SHL: case OP_SHR: return in.src[1].kind == OK_IMM32;
+            default: return false;
+        }
+    }
+    HD_FAST bool can_fuse_setp(uint32_t ii, uint32_t bb_e, bool is_sass) const {
         const Inst& in = inst[ii];
         if (in.dst.kind != OK_REG || use_cnt[in.dst.id] != 1u || def_cnt[in.dst.id] != 1u) return false;
         uint16_t d = in.dst.id;
@@ -147,7 +193,7 @@ struct PtxIr {
                 (nk.op == OP_SELP && nk.pred_vid == 0xFFFFu && nk.src[2].kind == OK_REG && nk.src[2].id == d && !nk.src[2].neg) ||
                 (nk.op == OP_SETP && nk.pred_vid == 0xFFFFu && nk.src_ty != 0 && nk.nsrc >= 3 && !is_64(nk.ty) && nk.src[2].kind == OK_REG && nk.src[2].id == d && !nk.src[2].neg))
                 return true;
-            if (clobbers(nk)) return false;
+            if (inst_clobbers_pred(nk, is_sass)) return false;
         }
         return false;
     }
@@ -477,6 +523,17 @@ struct PtxIr {
         }
         auto part = [&](uint32_t k, const char* lit) -> bool { return k < np && sv_eq(ms + ps[k], pl[k], lit); };
 
+        if (part(0, "fence")) {
+            if (in.pred_vid != 0xFFFFu || !part(1, "proxy") || !part(2, "async")) return GPUKC_ERR_UNSUPPORTED_OP;
+            if (np == 4u && part(3, "shared")) {
+                if (pos + 5u > tlen || text[pos] != ':' || text[pos + 1] != ':' ||
+                    text[pos + 2] != 'c' || text[pos + 3] != 't' || text[pos + 4] != 'a')
+                    return GPUKC_ERR_UNSUPPORTED_OP;
+                pos += 5u;
+            } else if (np != 3u) return GPUKC_ERR_UNSUPPORTED_OP;
+            if (!eat_ch(';')) return GPUKC_ERR_PARSE;
+            in.op = OP_MEMBAR; in.sub = 1u; ninst++; return GPUKC_OK;
+        }
         if (part(0, "wgmma")) {
             if (in.pred_vid != 0xFFFFu) return GPUKC_ERR_UNSUPPORTED_OP;
             in.op = OP_WGMMA; has_wgmma = 1;
@@ -705,10 +762,11 @@ struct PtxIr {
         return GPUKC_OK;
     }
 
-    HD_STAGE GpukcStatus parse(const uint8_t* bytes, uint32_t size) {
+    HD_STAGE GpukcStatus parse(const uint8_t* bytes, uint32_t size, uint32_t tgt = GPUKC_TARGET_RDNA3, uint32_t tflags = 0) {
         text = reinterpret_cast<const char*>(bytes); tlen = size; pos = 0; line = 1; err_det = 0;
         mem_zero(entry_name, sizeof(entry_name));
         num_params = nshared = ngrp = has_backedge = has_barrier = uses_tid = nwg_grp = has_wgmma = 0;
+        target_arch = uint8_t(tgt); tune_flags = tflags;
         param_bytes = nvreg = nlabel = nbb = ninst = rpo_n = 0;
         shared_bytes = num_barriers = max_reg = 0;
 
@@ -762,7 +820,7 @@ struct PtxIr {
 
             // Peek ahead for label `name:`
             uint32_t save_p = pos, save_l = line, lo = 0, ll = 0;
-            if (text[pos] != '@' && read_tok(lo, ll) && eat_ch(':')) {
+            if (text[pos] != '@' && read_tok(lo, ll) && eat_ch(':') && (pos >= tlen || text[pos] != ':')) {
                 int32_t li = find_or_add_label(lo, ll);
                 if (li < 0) return GPUKC_ERR_OUT_OF_SCRATCH;
                 if (ninst > bb_start[nbb - 1] || need_new_bb) {
@@ -904,32 +962,57 @@ struct PtxIr {
 
     HD_STAGE void sched_region(uint32_t rs, uint32_t re, uint16_t term_pred) {
         uint32_t n = re - rs;
-        if (n < 3u || n > 128u) return;
+        uint32_t smode = tune_flags & 3u;
+        if (n < 3u || n > 128u || smode == 3u) return;
+        bool is_sass = (target_arch >= GPUKC_TARGET_SM75);
+        bool pin_term = is_sass ? (((tune_flags >> 11) & 1u) != 0) : (((tune_flags >> 11) & 1u) == 0);
         auto& adj = s_adj; auto& raw_e = s_raw; auto& indeg = s_indeg; auto& h = s_h; auto& est = s_est;
         auto& rem_use = s_rem; auto& lat = s_lat; auto& is_ld = s_isld; auto& order = s_ord;
+        uint32_t tp_idx = 0xFFFFFFFFu, wg_wait = 0xFFFFFFFFu;
+        if (has_wgmma)
+            for (uint32_t i = 0; i < n; ++i)
+                if (inst[rs + i].op == OP_WGMMA && inst[rs + i].sub == 2u) wg_wait = i;
+        bool wg_post = (wg_wait != 0xFFFFFFFFu && n - 1u - wg_wait >= 4u);
         for (uint32_t i = 0; i < n; ++i) {
             adj[i][0] = adj[i][1] = raw_e[i][0] = raw_e[i][1] = 0; indeg[i] = est[i] = rem_use[i] = 0;
             const Inst& in = inst[rs + i];
-            lat[i] = inst_lat(in);
+            lat[i] = (in.op == OP_WGMMA) ? (wg_post ? 1u : 16u) : inst_lat(in);
             is_ld[i] = (in.op == OP_LD_GLOBAL) ? uint8_t(0x80u | in.sub) : ((in.op == OP_LD_SHARED) ? uint8_t(in.sub) : 0u);
-            h[i] = (term_pred != 0xFFFFu && in.dst.kind == OK_REG && in.dst.id == term_pred) ? 0u
-                 : uint16_t(lat[i] + (in.op == OP_LD_PARAM ? 24u : 0u));
+            if (term_pred != 0xFFFFu && in.dst.kind == OK_REG && in.dst.id == term_pred) tp_idx = i;
+            uint16_t lboost = (smode == 1u && is_ld[i]) ? 12u : 0u;
+            uint16_t pboost = (smode != 2u && in.op == OP_LD_PARAM) ? 24u : 0u;
+            uint16_t wboost = (wg_post && in.op == OP_WGMMA && in.sub != 2u) ? 64u : 0u;
+            h[i] = uint16_t(lat[i] + lboost + pboost + wboost);
         }
         auto add_edge = [&](uint32_t a, uint32_t b, bool raw_ld) {
             uint64_t bit = 1ull << (b & 63u);
             if (!(adj[a][b >> 6] & bit)) { adj[a][b >> 6] |= bit; indeg[b]++; }
             if (raw_ld && !(raw_e[a][b >> 6] & bit)) { raw_e[a][b >> 6] |= bit; rem_use[a]++; }
         };
+        auto touches_wg = [&](const Inst& in, uint16_t* rd, uint8_t nrd, uint16_t* wr, uint8_t nwr) -> bool {
+            if (!has_wgmma) return false;
+            if (in.op == OP_WGMMA || in.op == OP_LD_SHARED || in.op == OP_ST_SHARED) return true;
+            for (uint32_t g = 0; g < nwg_grp; ++g)
+                for (uint32_t k = 0; k < 32u; ++k) {
+                    uint16_t v = wg_grp[g][k];
+                    for (uint8_t a = 0; a < nrd; ++a) if (rd[a] == v) return true;
+                    for (uint8_t a = 0; a < nwr; ++a) if (wr[a] == v) return true;
+                }
+            return false;
+        };
         uint16_t rdi[10], wri[5], rdj[10], wrj[5];
         uint8_t nrdi, nwri, nrdj, nwrj;
         for (uint32_t i = 0; i < n; ++i) {
             uint8_t mi = inst_rw(inst[rs + i], rdi, wri, nrdi, nwri);
+            bool wgi = has_wgmma && touches_wg(inst[rs + i], rdi, nrdi, wri, nwri);
             for (uint32_t j = i + 1u; j < n; ++j) {
                 uint8_t mj = inst_rw(inst[rs + j], rdj, wrj, nrdj, nwrj);
                 bool raw = false, dep = false;
+                if (wgi && (inst[rs + i].op == OP_WGMMA || inst[rs + j].op == OP_WGMMA) &&
+                    touches_wg(inst[rs + j], rdj, nrdj, wrj, nwrj)) dep = true;
                 for (uint8_t a = 0; a < nwri && !raw; ++a)
                     for (uint8_t b = 0; b < nrdj; ++b) if (wri[a] == rdj[b]) { raw = true; break; }
-                if (!raw) {
+                if (!raw && !dep) {
                     for (uint8_t a = 0; a < nrdi && !dep; ++a)
                         for (uint8_t b = 0; b < nwrj; ++b) if (rdi[a] == wrj[b]) { dep = true; break; }
                     for (uint8_t a = 0; a < nwri && !dep; ++a)
@@ -940,6 +1023,30 @@ struct PtxIr {
                     }
                 }
                 if (raw || dep) add_edge(i, j, raw && is_ld[i]);
+            }
+        }
+        if (wg_post)
+            for (uint32_t j = wg_wait + 1u; j < n; ++j) add_edge(wg_wait, j, false);
+        // Early term_pred placement: keep all pred-clobbering ops before term_pred, then give term_pred high priority
+        if (tp_idx != 0xFFFFFFFFu) {
+            if (pin_term) {
+                h[tp_idx] = 0u;
+            } else {
+                uint64_t reach[2] = {0, 0};
+                reach[tp_idx >> 6] |= (1ull << (tp_idx & 63u));
+                for (uint32_t i = tp_idx; i < n; ++i)
+                    if (reach[i >> 6] & (1ull << (i & 63u))) { reach[0] |= adj[i][0]; reach[1] |= adj[i][1]; }
+                bool can_hoist = (inst[rs + tp_idx].op == OP_SETP && inst[rs + tp_idx].pred_vid == 0xFFFFu);
+                for (uint32_t k = 0; k < n && can_hoist; ++k)
+                    if (k != tp_idx && (reach[k >> 6] & (1ull << (k & 63u))) && inst_clobbers_pred(inst[rs + k], is_sass))
+                        can_hoist = false;
+                if (can_hoist) {
+                    for (uint32_t k = 0; k < n; ++k)
+                        if (k != tp_idx && inst_clobbers_pred(inst[rs + k], is_sass)) add_edge(k, tp_idx, false);
+                    h[tp_idx] = is_sass ? 18u : 12u;
+                } else {
+                    h[tp_idx] = 0u;
+                }
             }
         }
         // Backward critical-path height
@@ -957,12 +1064,29 @@ struct PtxIr {
             h[i] = best;
         }
         // Forward list scheduling with live-load pressure throttle
+        static constexpr uint16_t S_LIM_R[4] = {10, 6, 12, 16}, G_LIM_R[4] = {12, 8, 12, 20};
+        static constexpr uint16_t S_LIM_S[4] = {6, 10, 12, 16}, G_LIM_S[4] = {8, 12, 12, 20};
+        uint32_t ilvl = (tune_flags >> 2) & 3u;
+        uint16_t lim_s = is_sass ? S_LIM_S[ilvl] : S_LIM_R[ilvl];
+        uint16_t lim_g = is_sass ? G_LIM_S[ilvl] : G_LIM_R[ilvl];
         uint64_t rdy[2] = {0, 0};
         for (uint32_t i = 0; i < n; ++i) if (!indeg[i]) rdy[i >> 6] |= (1ull << (i & 63u));
-        uint16_t cur = 0, inflight_g = 0, inflight_s = 0;
+        uint16_t cur = 0, inflight_g = 0, inflight_s = 0, prev_setp_d = 0xFFFFu;
         for (uint32_t step = 0; step < n; ++step) {
             uint32_t pick = 0xFFFFFFFFu;
-            bool thr_s = (inflight_s >= 10u), thr_g = (inflight_g >= 12u);
+            // Keep setp -> combined setp.{and,or,xor} adjacent so hardware pred fusion never breaks
+            if (prev_setp_d != 0xFFFFu) {
+                for (uint32_t w = 0; w < 2u && pick == 0xFFFFFFFFu; ++w) {
+                    uint64_t m = rdy[w];
+                    while (m) {
+                        uint32_t b = ctz64(m); m &= m - 1;
+                        uint32_t i = (w << 6) | b;
+                        const Inst& ci = inst[rs + i];
+                        if (ci.op == OP_SETP && ci.src_ty != 0 && ci.nsrc >= 3u && ci.src[2].kind == OK_REG && ci.src[2].id == prev_setp_d) { pick = i; break; }
+                    }
+                }
+            }
+            bool thr_s = (inflight_s >= lim_s), thr_g = (inflight_g >= lim_g);
             auto try_pick = [&](bool only_ready_now, bool skip_thr) -> uint32_t {
                 uint32_t bp = 0xFFFFFFFFu;
                 for (uint32_t w = 0; w < 2u; ++w) {
@@ -980,13 +1104,15 @@ struct PtxIr {
                 }
                 return bp;
             };
-            if (thr_s || thr_g) pick = try_pick(true, true);
+            if (pick == 0xFFFFFFFFu && (thr_s || thr_g)) pick = try_pick(true, true);
             if (pick == 0xFFFFFFFFu && (thr_s || thr_g)) pick = try_pick(false, true);
             if (pick == 0xFFFFFFFFu) pick = try_pick(true, false);
             if (pick == 0xFFFFFFFFu) pick = try_pick(false, false);
             if (est[pick] > cur) cur = est[pick];
             rdy[pick >> 6] &= ~(1ull << (pick & 63u));
             order[step] = uint8_t(pick);
+            const Inst& pi = inst[rs + pick];
+            prev_setp_d = (pi.op == OP_SETP && pi.pred_vid == 0xFFFFu && pi.dst.kind == OK_REG) ? pi.dst.id : 0xFFFFu;
             if (is_ld[pick] && rem_use[pick]) {
                 uint16_t cnt = uint16_t(is_ld[pick] & 0x7Fu);
                 if (is_ld[pick] & 0x80u) inflight_g = uint16_t(inflight_g + cnt);
@@ -1046,14 +1172,43 @@ struct PtxIr {
         }
     }
 
-    HD_STAGE void opt_pipeline_loops(uint32_t U) {
-        if (U < 2u || (U & 1u)) return;
+    HD_STAGE void count_use_def() {
         uint16_t rd[10], wr[5]; uint8_t nrd, nwr;
-        auto is_pure_alu = [](uint8_t op) -> bool {
-            return op == OP_FMA || op == OP_MAD || op == OP_MUL || op == OP_ADD || op == OP_SUB ||
-                   op == OP_AND || op == OP_OR || op == OP_XOR || op == OP_NOT || op == OP_SHL || op == OP_SHR ||
-                   op == OP_MIN || op == OP_MAX || op == OP_ABS || op == OP_NEG || op == OP_MOV || op == OP_CVT || op == OP_SELP;
-        };
+        for (uint32_t v = 0; v < nvreg; ++v) use_cnt[v] = def_cnt[v] = 0;
+        for (uint32_t r2 = 0; r2 < rpo_n; ++r2) {
+            uint32_t bb = rpo[r2];
+            for (uint32_t i = bb_start[bb]; i < bb_end[bb]; ++i) {
+                inst_rw(inst[i], rd, wr, nrd, nwr);
+                for (uint8_t k = 0; k < nrd; ++k) if (rd[k] < nvreg) use_cnt[rd[k]]++;
+                for (uint8_t k = 0; k < nwr; ++k) if (wr[k] < nvreg) def_cnt[wr[k]]++;
+                if (inst[i].op == OP_WGMMA && inst[i].sub >= 3u) {
+                    uint32_t g = inst[i].flags;
+                    for (uint32_t k = 0; k < 32u; ++k) { uint16_t v = wg_grp[g][k]; use_cnt[v]++; def_cnt[v]++; }
+                }
+            }
+        }
+    }
+
+    HD_STAGE void mark_reach(const uint64_t seed[4], uint64_t out[4]) const {
+        for (uint32_t w = 0; w < 4u; ++w) out[w] = seed[w];
+        bool chg = true;
+        while (chg) {
+            chg = false;
+            for (uint32_t ri = 0; ri < rpo_n; ++ri) {
+                uint32_t b = rpo[ri];
+                if (bs_get(out, b)) continue;
+                uint64_t ov = (succ[b][0] & out[0]) | (succ[b][1] & out[1]) | (succ[b][2] & out[2]) | (succ[b][3] & out[3]);
+                if (ov) { bs_set(out, b); chg = true; }
+            }
+        }
+    }
+
+    HD_STAGE void opt_pipeline_loops(uint32_t U, bool ping_pong = false) {
+        U = unroll_override(U);
+        if (U < 2u || (U & 1u)) return;
+        if (((tune_flags >> 9) & 3u) == 1u) ping_pong = false;
+        uint16_t rd[10], wr[5]; uint8_t nrd, nwr;
+        auto is_pure_alu = is_pure_alu_op;
         for (uint32_t ri = 0; ri < rpo_n; ++ri) {
             uint32_t b = rpo[ri], sl_l = 0, sl_m = 0;
             if (!is_simple_loop_at(b, sl_l, sl_m) || sl_l != b) continue;
@@ -1070,16 +1225,7 @@ struct PtxIr {
             for (uint32_t x = 0; x < nbb; ++x) if (bs_get(succ[pb], x)) pb_ns++;
             if (pb_ns != 1u || (bb_end[pb] > bb_start[pb] && inst[bb_end[pb] - 1u].op == OP_RET)) continue;
 
-            // Compute global use/def counts
-            for (uint32_t v = 0; v < nvreg; ++v) use_cnt[v] = def_cnt[v] = 0;
-            for (uint32_t r2 = 0; r2 < rpo_n; ++r2) {
-                uint32_t bb = rpo[r2];
-                for (uint32_t i = bb_start[bb]; i < bb_end[bb]; ++i) {
-                    inst_rw(inst[i], rd, wr, nrd, nwr);
-                    for (uint8_t k = 0; k < nrd; ++k) if (rd[k] < nvreg) use_cnt[rd[k]]++;
-                    for (uint8_t k = 0; k < nwr; ++k) if (wr[k] < nvreg) def_cnt[wr[k]]++;
-                }
-            }
+            count_use_def();
             if (def_cnt[pvid] != 1u || use_cnt[pvid] != 1u) continue;
 
             // Locate SETP defining pvid and induction variable iv
@@ -1199,7 +1345,7 @@ struct PtxIr {
             }
             if (!ok) continue;
 
-            // Unroll body U times with constant load offsets
+            // Unroll body U times with constant load offsets (optional 2-bank ping-pong for RDNA LDS hiding)
             Inst lds[4], ptrs[4], comps[40], iv_add = inst[iv_add_i], iv_setp = inst[setp_i], br_in = term;
             for (uint32_t k = 0; k < n_ld; ++k) lds[k] = inst[ld_idx[k]];
             for (uint32_t p = 0; p < n_ptr; ++p) ptrs[p] = inst[ptr_idx[p]];
@@ -1208,19 +1354,338 @@ struct PtxIr {
             int32_t delta_b = int32_t(new_b) - int32_t(be - bs);
             if (int32_t(ninst) + delta_b > int32_t(MAX_INSTS)) continue;
 
+            bool pp = ping_pong && nv0 > 0u && nv0 <= 16u && nvreg + nv0 <= MAX_VREGS;
+            uint16_t v1[16] = {};
+            if (pp) for (uint32_t m = 0; m < nv0; ++m) v1[m] = alloc_vreg(vty[v0[m]]);
+            auto remap_v = [&](Inst& x, bool odd) {
+                if (!pp || !odd) return;
+                auto rep = [&](uint16_t& id) { for (uint32_t m = 0; m < nv0; ++m) if (v0[m] == id) { id = v1[m]; break; } };
+                if (x.dst.kind == OK_REG) rep(x.dst.id);
+                if ((x.op == OP_LD_SHARED || x.op == OP_LD_GLOBAL) && x.sub > 1u)
+                    for (uint32_t k = 0; k < x.sub; ++k) rep(x.vec[k]);
+                for (uint32_t a = 0; a < x.nsrc; ++a) if (x.src[a].kind == OK_REG) rep(x.src[a].id);
+            };
+            auto emit_lds = [&](uint32_t s, uint32_t& wi) {
+                for (uint32_t k = 0; k < n_ld; ++k) {
+                    Inst x = lds[k]; x.src[0].lo += s * ptr_stride[ld_pi[k]];
+                    remap_v(x, (s & 1u) != 0); inst[wi++] = x;
+                }
+            };
+
             uint32_t nb_s = bb_start[b], w = nb_s;
             splice_bb(b, bb_end[b], delta_b);
             iv_add.src[1].lo = U;
+            if (pp) emit_lds(0u, w);
             for (uint32_t s = 0; s < U; ++s) {
-                for (uint32_t k = 0; k < n_ld; ++k) { Inst x = lds[k]; x.src[0].lo += s * ptr_stride[ld_pi[k]]; inst[w++] = x; }
+                if (!pp) emit_lds(s, w);
+                else if (s + 1u < U) emit_lds(s + 1u, w);
                 if (s + 1u == U) {
                     for (uint32_t p = 0; p < n_ptr; ++p) { Inst x = ptrs[p]; x.src[1].lo = U * ptr_stride[p]; inst[w++] = x; }
                     inst[w++] = iv_add; inst[w++] = iv_setp;
                 }
-                for (uint32_t c = 0; c < n_comp; ++c) inst[w++] = comps[c];
+                for (uint32_t c = 0; c < n_comp; ++c) { Inst x = comps[c]; remap_v(x, (s & 1u) != 0); inst[w++] = x; }
             }
             inst[w++] = br_in;
         }
+    }
+
+    // Sound small if-conversion for SASS: predicates tiny straight-line skip blocks (<= 6 native-pred ops)
+    HD_STAGE void opt_if_convert() {
+        auto can_pred = [&](const Inst& in) -> bool {
+            if (in.pred_vid != 0xFFFFu || in.dst_pred != 0xFFFFu || !sass_can_native_pred(in)) return false;
+            if (in.op == OP_LD_GLOBAL || in.op == OP_ST_GLOBAL || in.op == OP_LD_SHARED || in.op == OP_ST_SHARED) return true;
+            if (in.op == OP_MAD && in.sub == MUL_WIDE) return in.src[2].kind == OK_REG && param_cb[in.src[2].id] != 0;
+            return in.op != OP_CVTA_GLOBAL && in.op != OP_CVTA_SHARED && !is_64(in.ty);
+        };
+        uint16_t rd[10], wr[5]; uint8_t nrd, nwr;
+        for (uint32_t pass = 0; pass < 4u; ++pass) {
+            bool chg = false;
+            for (uint32_t ri = 0; ri < rpo_n; ++ri) {
+                uint32_t b = rpo[ri], bs = bb_start[b], be = bb_end[b];
+                if (be <= bs) continue;
+                const Inst& term = inst[be - 1u];
+                if (term.op != OP_BRA || term.pred_vid == 0xFFFFu) continue;
+                uint32_t tb = term.src[0].id, fb = b + 1u;
+                bool chain_ok = true;
+                while (fb < nbb && bb_start[fb] == bb_end[fb]) {
+                    uint32_t ep = 0;
+                    for (uint32_t x = 0; x < nbb; ++x) if (rpos[x] != 0xFFFFu && bs_get(succ[x], fb)) ep++;
+                    if (ep != 1u) { chain_ok = false; break; }
+                    fb++;
+                }
+                if (!chain_ok || fb >= nbb || fb == b || fb == tb || tb != fb + 1u) continue;
+                uint32_t fbs = bb_start[fb], fbe = bb_end[fb];
+                if (fbe <= fbs || fbe - fbs > 6u) continue;
+                if (inst[fbe - 1u].op == OP_BRA || inst[fbe - 1u].op == OP_RET) continue;
+                uint32_t fb_preds = 0, tb_preds = 0;
+                for (uint32_t x = 0; x < nbb; ++x) {
+                    if (rpos[x] == 0xFFFFu) continue;
+                    if (bs_get(succ[x], fb)) fb_preds++;
+                    if (bs_get(succ[x], tb)) tb_preds++;
+                }
+                if (fb_preds != 1u) continue;
+                uint16_t pv = term.pred_vid; bool ok = true;
+                for (uint32_t i = fbs; i < fbe && ok; ++i) {
+                    if (!can_pred(inst[i])) { ok = false; break; }
+                    inst_rw(inst[i], rd, wr, nrd, nwr);
+                    for (uint8_t k = 0; k < nwr; ++k) if (wr[k] == pv) ok = false;
+                    for (uint8_t k = 0; k < nrd; ++k) if (rd[k] == pv) ok = false;
+                }
+                if (!ok) continue;
+                uint8_t pinv = uint8_t(!term.pred_inv);
+                uint32_t w = be - 1u;
+                for (uint32_t i = fbs; i < fbe; ++i) {
+                    Inst x = inst[i]; x.pred_vid = pv; x.pred_inv = pinv; x.bb = uint16_t(b);
+                    inst[w++] = x;
+                }
+                for (uint32_t e = b + 1u; e <= fb; ++e) bb_start[e] = bb_end[e] = uint16_t(w);
+                if (tb_preds == 2u && tb != 0u && tb != b) {
+                    uint32_t tbs = bb_start[tb], tbe = bb_end[tb];
+                    for (uint32_t i = tbs; i < tbe; ++i) { Inst x = inst[i]; x.bb = uint16_t(b); inst[w++] = x; }
+                    for (uint32_t e = b + 1u; e <= tb; ++e) bb_start[e] = bb_end[e] = uint16_t(w);
+                }
+                bb_end[b] = uint16_t(w);
+                chg = true; break;
+            }
+            if (!chg) break;
+            compute_cfg();
+        }
+    }
+
+    // Sound pure-ALU counted self-loop unroller with exact 1x remainder tail (exact for all 2^32 inputs)
+    HD_STAGE void opt_unroll_alu_loops(uint32_t U) {
+        U = unroll_override(U);
+        if (U < 2u || U > 8u) return;
+        uint16_t rd[10], wr[5]; uint8_t nrd, nwr;
+        uint32_t orig_nbb = nbb;
+        for (;;) {
+            bool chg = false;
+            for (uint32_t ri = 0; ri < rpo_n; ++ri) {
+                uint32_t b = rpo[ri], sl_l = 0, sl_m = 0;
+                if (b >= orig_nbb || !is_simple_loop_at(b, sl_l, sl_m) || sl_l != b) continue;
+                uint32_t bs = bb_start[b], be = bb_end[b];
+                if (be <= bs + 3u || be - bs > 24u) continue;
+                const Inst& term = inst[be - 1u];
+                if (term.op != OP_BRA || term.pred_vid == 0xFFFFu || term.pred_inv || term.src[0].id != b) continue;
+                uint16_t pvid = term.pred_vid;
+
+                count_use_def();
+                if (def_cnt[pvid] != 1u || use_cnt[pvid] != 1u) continue;
+
+                uint32_t setp_i = 0xFFFFFFFFu, add_i = 0xFFFFFFFFu;
+                for (uint32_t i = bs; i + 1u < be; ++i) {
+                    const Inst& in = inst[i];
+                    if (in.op == OP_SETP && in.pred_vid == 0xFFFFu && in.src_ty == 0 && !is_f(in.ty) && !is_64(in.ty) &&
+                        in.dst.kind == OK_REG && in.dst.id == pvid && in.src[0].kind == OK_REG && !in.src[0].neg) {
+                        setp_i = i; break;
+                    }
+                }
+                if (setp_i == 0xFFFFFFFFu) continue;
+                const Inst& sp = inst[setp_i];
+                uint16_t iv = sp.src[0].id;
+                for (uint32_t i = bs; i < setp_i; ++i) {
+                    const Inst& in = inst[i];
+                    if (in.op == OP_ADD && in.pred_vid == 0xFFFFu && !is_f(in.ty) && !is_64(in.ty) &&
+                        in.dst.kind == OK_REG && in.dst.id == iv &&
+                        in.src[0].kind == OK_REG && in.src[0].id == iv && !in.src[0].neg &&
+                        in.src[1].kind == OK_IMM32 && !in.src[1].neg && in.src[1].lo != 0u) {
+                        add_i = i; break;
+                    }
+                }
+                if (add_i == 0xFFFFFFFFu) continue;
+                uint32_t step_u = inst[add_i].src[1].lo, neg_step = 0u - step_u;
+                bool pat1 = (sp.sub == CMP_NE && sp.src[1].kind == OK_IMM32 && !sp.src[1].neg && sp.src[1].lo == 0u &&
+                             int32_t(step_u) < 0 && neg_step <= 64u && (neg_step & (neg_step - 1u)) == 0u);
+                bool pat2 = (sp.sub == CMP_LT && step_u == 1u && !sp.src[1].neg && (sp.src[1].kind == OK_IMM32 || sp.src[1].kind == OK_REG));
+                if (!pat1 && !pat2) continue;
+
+                Inst body[24]; uint32_t nbody = 0; bool ok = true;
+                uint16_t bnd_r = (pat2 && sp.src[1].kind == OK_REG) ? sp.src[1].id : 0xFFFFu;
+                if (bnd_r == iv) continue;
+                for (uint32_t i = bs; i + 1u < be && ok; ++i) {
+                    if (i == add_i || i == setp_i) continue;
+                    const Inst& in = inst[i];
+                    if (!is_pure_alu_op(in.op) || in.pred_vid != 0xFFFFu || in.dst_pred != 0xFFFFu || nbody >= 24u) { ok = false; break; }
+                    inst_rw(in, rd, wr, nrd, nwr);
+                    for (uint8_t k = 0; k < nrd; ++k) if (rd[k] == iv || rd[k] == pvid) ok = false;
+                    for (uint8_t k = 0; k < nwr; ++k) if (wr[k] == iv || wr[k] == pvid || wr[k] == bnd_r) ok = false;
+                    body[nbody++] = in;
+                }
+                if (!ok || !nbody) continue;
+
+                uint32_t need_inst = (U + 1u) * nbody + 20u;
+                if (ninst + need_inst > MAX_INSTS || nbb + 7u > MAX_BBS || nvreg + 5u > MAX_VREGS) continue;
+
+                Inst iv_add = inst[add_i], sp_orig = sp, br_orig = term;
+                uint16_t tv = alloc_vreg(T_U32);
+                uint16_t p1 = alloc_vreg(T_PRED), p2 = alloc_vreg(T_PRED), p3 = alloc_vreg(T_PRED), p4 = alloc_vreg(T_PRED);
+
+                auto add_bb = [&]() -> uint16_t { uint16_t id = nbb++; bb_start[id] = bb_end[id] = ninst; return id; };
+                auto emit_i = [&](uint16_t bb_id, const Inst& x) { Inst c = x; c.bb = bb_id; inst[ninst++] = c; bb_end[bb_id] = ninst; };
+                auto mk_bra = [](uint16_t tgt, uint16_t pv = 0xFFFFu) -> Inst {
+                    Inst x{}; x.op = OP_BRA; x.pred_vid = pv; x.dst_pred = 0xFFFFu; x.nsrc = 1; x.src[0] = {OK_LABEL, 0, tgt, 0, 0}; return x;
+                };
+                auto mk_setp = [](uint8_t ty, uint8_t cc, uint16_t dp, Opnd a, Opnd b2) -> Inst {
+                    Inst x{}; x.op = OP_SETP; x.ty = ty; x.sub = cc; x.pred_vid = 0xFFFFu; x.dst_pred = 0xFFFFu;
+                    x.dst = {OK_REG, 0, dp, 0, 0}; x.nsrc = 2; x.src[0] = a; x.src[1] = b2; return x;
+                };
+                auto mk_alu = [](uint8_t op, uint8_t ty, uint16_t d, Opnd a, Opnd b2) -> Inst {
+                    Inst x{}; x.op = op; x.ty = ty; x.pred_vid = 0xFFFFu; x.dst_pred = 0xFFFFu;
+                    x.dst = {OK_REG, 0, d, 0, 0}; x.nsrc = 2; x.src[0] = a; x.src[1] = b2; return x;
+                };
+
+                // Identify loop-local single-def 32-bit temps in body[] so each unrolled copy gets independent live ranges
+                uint16_t loc_v[24]; uint32_t nloc = 0;
+                for (uint32_t j = 0; j < nbody; ++j) {
+                    if (body[j].dst.kind != OK_REG) continue;
+                    uint16_t dv = body[j].dst.id;
+                    if (dv >= nvreg || is_64(vty[dv]) || def_cnt[dv] != 1u) continue;
+                    bool in_wg = false;
+                    for (uint32_t g = 0; g < nwg_grp && !in_wg; ++g)
+                        for (uint32_t k = 0; k < 32u; ++k) if (wg_grp[g][k] == dv) { in_wg = true; break; }
+                    if (in_wg) continue;
+                    uint32_t in_u = 0; bool pre_use = false;
+                    for (uint32_t k = 0; k < nbody; ++k) {
+                        inst_rw(body[k], rd, wr, nrd, nwr);
+                        for (uint8_t m = 0; m < nrd; ++m) if (rd[m] == dv) { in_u++; if (k <= j) pre_use = true; }
+                    }
+                    if (!pre_use && in_u == use_cnt[dv] && nloc < 24u) loc_v[nloc++] = dv;
+                }
+                bool do_ren = (nloc > 0u && nvreg + nloc * U <= MAX_VREGS);
+                auto emit_unroll_body = [&](uint16_t bb_id) {
+                    for (uint32_t u = 0; u < U; ++u) {
+                        uint16_t rmap[24] = {};
+                        if (do_ren) for (uint32_t m = 0; m < nloc; ++m) rmap[m] = alloc_vreg(vty[loc_v[m]]);
+                        for (uint32_t j = 0; j < nbody; ++j) {
+                            Inst x = body[j];
+                            if (do_ren) {
+                                auto rep = [&](uint16_t& id) { for (uint32_t m = 0; m < nloc; ++m) if (loc_v[m] == id) { id = rmap[m]; break; } };
+                                if (x.dst.kind == OK_REG) rep(x.dst.id);
+                                for (uint32_t s = 0; s < x.nsrc; ++s) if (x.src[s].kind == OK_REG) rep(x.src[s].id);
+                            }
+                            emit_i(bb_id, x);
+                        }
+                    }
+                };
+
+                Opnd o_iv = {OK_REG, 0, iv, 0, 0}, o_tv = {OK_REG, 0, tv, 0, 0};
+                uint16_t b_g1 = add_bb(), b_g2 = add_bb(), b_un = add_bb(), b_mid = add_bb(), b_tail = add_bb(), b_hop = add_bb();
+                // Replace b in-place with jump to b_g1 (zero incoming edge patching needed)
+                inst[bs] = mk_bra(b_g1); inst[bs].bb = uint16_t(b); bb_end[b] = uint16_t(bs + 1u);
+
+                bb_start[b_g1] = bb_end[b_g1] = ninst;
+                if (pat1) {
+                    uint32_t k = neg_step, M = U * k;
+                    if (k > 1u) {
+                        emit_i(b_g1, mk_alu(OP_AND, T_U32, tv, o_iv, {OK_IMM32, 0, 0, k - 1u, 0}));
+                        emit_i(b_g1, mk_setp(T_U32, CMP_NE, p1, o_tv, {OK_IMM32, 0, 0, 0u, 0}));
+                        emit_i(b_g1, mk_bra(b_tail, p1));
+                    }
+                    bb_start[b_g2] = bb_end[b_g2] = ninst;
+                    emit_i(b_g2, mk_setp(T_U32, CMP_LT, p2, o_iv, {OK_IMM32, 0, 0, M, 0}));
+                    emit_i(b_g2, mk_bra(b_tail, p2));
+                    bb_start[b_un] = bb_end[b_un] = ninst;
+                    emit_unroll_body(b_un);
+                    Inst ua = iv_add; ua.src[1].lo = 0u - M; emit_i(b_un, ua);
+                    emit_i(b_un, mk_setp(T_U32, CMP_GE, p3, o_iv, {OK_IMM32, 0, 0, M, 0}));
+                    emit_i(b_un, mk_bra(b_un, p3));
+                    bb_start[b_mid] = bb_end[b_mid] = ninst;
+                    emit_i(b_mid, mk_setp(T_U32, CMP_EQ, p4, o_iv, {OK_IMM32, 0, 0, 0u, 0}));
+                    emit_i(b_mid, mk_bra(uint16_t(sl_m), p4));
+                } else {
+                    uint8_t cty = sp_orig.ty; Opnd o_bnd = sp_orig.src[1];
+                    emit_i(b_g1, mk_setp(cty, CMP_GE, p1, o_iv, o_bnd));
+                    emit_i(b_g1, mk_bra(b_tail, p1));
+                    bb_start[b_g2] = bb_end[b_g2] = ninst;
+                    emit_i(b_g2, mk_alu(OP_SUB, T_U32, tv, o_bnd, o_iv));
+                    emit_i(b_g2, mk_setp(T_U32, CMP_LT, p2, o_tv, {OK_IMM32, 0, 0, U, 0}));
+                    if (o_bnd.kind == OK_IMM32) {
+                        Inst mv{}; mv.op = OP_MOV; mv.ty = T_U32; mv.pred_vid = 0xFFFFu; mv.dst_pred = 0xFFFFu;
+                        mv.dst = o_tv; mv.nsrc = 1; mv.src[0] = {OK_IMM32, 0, 0, o_bnd.lo - U, 0};
+                        emit_i(b_g2, mv);
+                    } else {
+                        emit_i(b_g2, mk_alu(OP_ADD, T_U32, tv, o_bnd, {OK_IMM32, 0, 0, 0u - U, 0}));
+                    }
+                    emit_i(b_g2, mk_bra(b_tail, p2));
+                    bb_start[b_un] = bb_end[b_un] = ninst;
+                    emit_unroll_body(b_un);
+                    Inst ua = iv_add; ua.src[1].lo = U; emit_i(b_un, ua);
+                    emit_i(b_un, mk_setp(cty, CMP_LE, p3, o_iv, o_tv));
+                    emit_i(b_un, mk_bra(b_un, p3));
+                    bb_start[b_mid] = bb_end[b_mid] = ninst;
+                    emit_i(b_mid, mk_setp(cty, CMP_GE, p4, o_iv, o_bnd));
+                    emit_i(b_mid, mk_bra(uint16_t(sl_m), p4));
+                }
+                bb_start[b_tail] = bb_end[b_tail] = ninst;
+                for (uint32_t j = 0; j < nbody; ++j) emit_i(b_tail, body[j]);
+                emit_i(b_tail, iv_add);
+                emit_i(b_tail, sp_orig);
+                Inst bt = br_orig; bt.src[0].id = b_tail; emit_i(b_tail, bt);
+                bb_start[b_hop] = bb_end[b_hop] = ninst;
+                emit_i(b_hop, mk_bra(uint16_t(sl_m)));
+                compute_cfg();
+                chg = true; break;
+            }
+            if (!chg) break;
+        }
+    }
+
+    HD_STAGE void compute_non_uniform(uint64_t non_u[VREG_WORDS]) const {
+        for (uint32_t w = 0; w < VREG_WORDS; ++w) non_u[w] = 0;
+        uint16_t rd[10], wr[5]; uint8_t nrd, nwr;
+        bool chg = true;
+        for (uint32_t iter = 0; chg && iter <= nvreg; ++iter) {
+            chg = false;
+            for (uint32_t ri = 0; ri < rpo_n; ++ri) {
+                uint32_t b = rpo[ri];
+                for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
+                    const Inst& in = inst[i];
+                    inst_rw(in, rd, wr, nrd, nwr);
+                    bool bad = (in.pred_vid != 0xFFFFu || in.op == OP_LD_GLOBAL || in.op == OP_LD_SHARED ||
+                                in.op == OP_ATOM_GLOBAL || in.op == OP_ATOM_SHARED || in.op == OP_SHFL || in.op == OP_WGMMA);
+                    for (uint32_t s = 0; s < in.nsrc && !bad; ++s)
+                        if (in.src[s].kind == OK_SREG && (in.src[s].id <= SR_TID_Z || in.src[s].id == SR_LANEID)) bad = true;
+                    for (uint8_t k = 0; k < nrd && !bad; ++k) if (rd[k] < nvreg && bs_get(non_u, rd[k])) bad = true;
+                    if (bad) {
+                        for (uint8_t k = 0; k < nwr; ++k)
+                            if (wr[k] < nvreg && !bs_get(non_u, wr[k])) { bs_set(non_u, wr[k]); chg = true; }
+                    }
+                }
+            }
+        }
+        if (chg) for (uint32_t w = 0; w < VREG_WORDS; ++w) non_u[w] = ~0ull;
+    }
+
+    // True if any OP_ST_GLOBAL/OP_ATOM_GLOBAL can reach any OP_BAR (so RDNA barriers need vscnt + gl0_inv)
+    HD_STAGE bool bar_needs_vscnt() const {
+        if (!has_barrier) return false;
+        uint64_t reach_bar[4];
+        mark_reach(bb_barrier, reach_bar);
+        for (uint32_t ri = 0; ri < rpo_n; ++ri) {
+            uint32_t b = rpo[ri];
+            if (!bs_get(reach_bar, b)) continue;
+            for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i)
+                if (inst[i].op == OP_ST_GLOBAL || inst[i].op == OP_ATOM_GLOBAL) return true;
+        }
+        return false;
+    }
+
+    // Conservatively prove whether every conditional branch/exit/skip-branch reaching any OP_BAR is uniform
+    HD_STAGE bool all_barriers_convergent() const {
+        if (!has_barrier) return true;
+        uint64_t non_u[VREG_WORDS], reach_bar[4];
+        compute_non_uniform(non_u);
+        mark_reach(bb_barrier, reach_bar);
+        for (uint32_t ri = 0; ri < rpo_n; ++ri) {
+            uint32_t b = rpo[ri];
+            if (!bs_get(reach_bar, b)) continue;
+            for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
+                const Inst& in = inst[i];
+                if (in.pred_vid != 0xFFFFu && (in.op == OP_BRA || in.op == OP_RET || !sass_can_native_pred(in)))
+                    if (in.pred_vid >= nvreg || bs_get(non_u, in.pred_vid)) return false;
+            }
+        }
+        return true;
     }
 
     HD_STAGE void opt_ir() {
@@ -1389,14 +1854,17 @@ struct PtxIr {
                 if (coal) compact_bb(b);
             }
         }
-        // 2. Local basic-block list scheduler
+        // 1d. Small if-conversion (SASS) & pure-ALU counted loop unrolling (with 1x remainder)
+        if (target_arch >= GPUKC_TARGET_SM75) opt_if_convert();
+        opt_unroll_alu_loops(4u);
+        // 2. Local basic-block list scheduler (WGMMA stays in-region for counter/setp hiding)
         for (uint32_t ri = 0; ri < rpo_n; ++ri) {
             uint32_t b = rpo[ri], s = bb_start[b], e = bb_end[b], cur = s;
             while (cur < e) {
                 uint32_t rs = cur;
                 while (cur < e) {
                     const Inst& in = inst[cur];
-                    if (in.op == OP_BRA || in.op == OP_RET || in.op == OP_BAR || in.op == OP_WGMMA ||
+                    if (in.op == OP_BRA || in.op == OP_RET || in.op == OP_BAR ||
                         in.op == OP_MEMBAR || in.op == OP_ATOM_GLOBAL || in.op == OP_ATOM_SHARED || in.op == OP_SHFL)
                         break;
                     cur++;
@@ -1413,7 +1881,7 @@ struct PtxIr {
 
     HD_STAGE bool alloc_regs(uint32_t base_reg, uint32_t max_phys, bool use_sg_params = false, bool use_cb_params = false,
                              const uint8_t* tid_reg = nullptr, const uint8_t* ctaid_sg = nullptr,
-                             bool (*clobbers_pred)(const Inst&) = nullptr) {
+                             bool use_pred_fuse = false) {
         for (uint32_t v = 0; v < nvreg; ++v) { use_cnt[v] = def_cnt[v] = 0; preg[v] = preg_hi[v] = param_sg[v] = 0; }
         uint32_t nw = (nvreg + 63u) >> 6;
         for (uint32_t b = 0; b < nbb; ++b)
@@ -1472,8 +1940,11 @@ struct PtxIr {
                 while (m) { uint32_t bit = ctz64(m); m &= m - 1; touch(uint16_t((w << 6) | bit), be); }
             }
             for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i, ++lin) {
+                uint8_t op = inst[i].op;
                 inst_rw(inst[i], rd, wr, nrd, nwr);
-                for (uint8_t k = 0; k < nrd; ++k) touch(rd[k], lin);
+                bool is_sfu = use_cb_params && (op == OP_RSQRT || op == OP_RCP || op == OP_SQRT || op == OP_SIN || op == OP_COS || op == OP_EX2 || op == OP_LG2);
+                uint16_t re_p = is_sfu ? uint16_t(lin + 3u < be ? lin + 3u : be) : lin;
+                for (uint8_t k = 0; k < nrd; ++k) touch(rd[k], re_p);
                 for (uint8_t k = 0; k < nwr; ++k) touch(wr[k], lin);
                 if (inst[i].op == OP_WGMMA && inst[i].sub >= 3u) {
                     uint32_t g = inst[i].flags; wg_act |= uint8_t(1u << g);
@@ -1490,55 +1961,71 @@ struct PtxIr {
                 if (wg_act & (1u << g)) for (uint32_t k = 0; k < 32u; ++k) touch(wg_grp[g][k], uint16_t(lin - 1u));
 
         // live_in/live_out are dead now -> reuse union storage for linear scan
-        auto& q_lead = a_qlead; auto& q_idx = a_qidx; auto& q_mem = a_qmem;
-        auto& peer = a_peer; auto& ord = a_ord; auto& reg_end = a_rend;
+        auto& q_lead = a_qlead; auto& q_idx = a_qidx; auto& q_mem = a_qmem; auto& q_w = a_qw;
+        auto& peer = a_peer; auto& peer2 = a_peer2; auto& coal = a_coal; auto& ord = a_ord; auto& reg_end = a_rend;
         uint32_t nquad = 0;
-        for (uint32_t v = 0; v < nvreg; ++v) { q_lead[v] = 0xFFFFu; q_idx[v] = 0xFFFFu; peer[v] = 0xFFFFu; }
+        for (uint32_t v = 0; v < nvreg; ++v) { q_lead[v] = 0xFFFFu; q_idx[v] = 0xFFFFu; peer[v] = 0xFFFFu; peer2[v] = 0xFFFFu; coal[v] = 0xFFFFu; }
+        uint32_t rpol = (tune_flags >> 9) & 3u;
+        bool do_coal = (rpol != 2u) && (!use_cb_params || rpol == 3u);
+        lin = 0;
         for (uint32_t ri = 0; ri < rpo_n; ++ri) {
             uint32_t b = rpo[ri];
-            for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
+            for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i, ++lin) {
                 const Inst& in = inst[i];
-                if ((in.op == OP_LD_SHARED || in.op == OP_LD_GLOBAL) && in.sub == 4u && ty_bytes(in.ty) == 4u && nquad < 64u) {
+                if ((in.op == OP_LD_SHARED || in.op == OP_LD_GLOBAL) && in.sub == 4u && ty_bytes(in.ty) == 4u) {
+                    uint32_t vw = in.sub;
                     uint16_t ld = in.vec[0];
-                    if (ld < nvreg && q_idx[ld] != 0xFFFFu) continue;
-                    uint32_t same_defs = 0;
-                    for (uint32_t r2 = 0; r2 < rpo_n; ++r2) {
-                        uint32_t b2 = rpo[r2];
-                        for (uint32_t j = bb_start[b2]; j < bb_end[b2]; ++j) {
-                            const Inst& ij = inst[j];
-                            if ((ij.op == OP_LD_SHARED || ij.op == OP_LD_GLOBAL) && ij.sub == 4u && ty_bytes(ij.ty) == 4u &&
-                                ij.vec[0] == in.vec[0] && ij.vec[1] == in.vec[1] && ij.vec[2] == in.vec[2] && ij.vec[3] == in.vec[3])
-                                same_defs++;
+                    if (nquad < 64u && ld < nvreg && q_idx[ld] == 0xFFFFu) {
+                        uint32_t same_defs = 0;
+                        for (uint32_t r2 = 0; r2 < rpo_n; ++r2) {
+                            uint32_t b2 = rpo[r2];
+                            for (uint32_t j = bb_start[b2]; j < bb_end[b2]; ++j) {
+                                const Inst& ij = inst[j];
+                                if (ij.op == in.op && ij.sub == vw && ty_bytes(ij.ty) == 4u) {
+                                    bool eq = true;
+                                    for (uint32_t k = 0; k < vw; ++k) if (ij.vec[k] != in.vec[k]) eq = false;
+                                    if (eq) same_defs++;
+                                }
+                            }
                         }
-                    }
-                    bool ok = (same_defs > 0u);
-                    for (int k = 0; k < 4 && ok; ++k) {
-                        uint16_t vv = in.vec[k];
-                        if (vv >= nvreg || is_64(vty[vv]) || def_cnt[vv] != same_defs || q_lead[vv] != 0xFFFFu || iv_s[vv] == 0xFFFFu) { ok = false; break; }
-                        for (int m = 0; m < k; ++m) if (in.vec[m] == vv) ok = false;
-                    }
-                    if (ok) {
-                        q_idx[ld] = uint16_t(nquad);
-                        for (int k = 0; k < 4; ++k) {
-                            uint16_t vv = in.vec[k]; q_lead[vv] = ld; q_mem[nquad][k] = vv;
-                            if (iv_s[vv] < iv_s[ld]) iv_s[ld] = iv_s[vv];
-                            if (iv_e[vv] > iv_e[ld]) iv_e[ld] = iv_e[vv];
+                        bool ok = (same_defs > 0u);
+                        for (uint32_t k = 0; k < vw && ok; ++k) {
+                            uint16_t vv = in.vec[k];
+                            if (vv >= nvreg || is_64(vty[vv]) || def_cnt[vv] != same_defs || q_lead[vv] != 0xFFFFu || iv_s[vv] == 0xFFFFu) { ok = false; break; }
+                            for (uint32_t m = 0; m < k; ++m) if (in.vec[m] == vv) ok = false;
                         }
-                        nquad++;
+                        if (ok) {
+                            q_idx[ld] = uint16_t(nquad); q_w[nquad] = uint8_t(vw);
+                            for (uint32_t k = 0; k < vw; ++k) {
+                                uint16_t vv = in.vec[k]; q_lead[vv] = ld; q_mem[nquad][k] = vv;
+                                if (iv_s[vv] < iv_s[ld]) iv_s[ld] = iv_s[vv];
+                                if (iv_e[vv] > iv_e[ld]) iv_e[ld] = iv_e[vv];
+                            }
+                            nquad++;
+                        }
                     }
                 }
-                if (use_cb_params && (in.op == OP_FMA || in.op == OP_MAD || in.op == OP_ADD || in.op == OP_SUB || in.op == OP_MUL)) {
+                if (do_coal && (in.op == OP_FMA || in.op == OP_MAD) && is_f(in.ty) && !is_64(in.ty) &&
+                    in.dst.kind == OK_REG && in.src[2].kind == OK_REG && !in.src[2].neg &&
+                    in.dst.id != in.src[2].id && iv_s[in.dst.id] == lin && iv_e[in.src[2].id] == lin &&
+                    !is_64(vty[in.dst.id]) && !is_64(vty[in.src[2].id])) {
+                    coal[in.dst.id] = in.src[2].id;
+                }
+                if (use_cb_params && rpol != 1u && (in.op == OP_FMA || in.op == OP_MAD || in.op == OP_ADD || in.op == OP_SUB || in.op == OP_MUL)) {
                     uint16_t r0 = (in.src[0].kind == OK_REG && !param_cb[in.src[0].id]) ? in.src[0].id : 0xFFFFu;
                     uint16_t r1 = (in.nsrc > 1 && in.src[1].kind == OK_REG && !param_cb[in.src[1].id]) ? in.src[1].id : 0xFFFFu;
                     uint16_t r2 = (in.nsrc > 2 && in.src[2].kind == OK_REG && !param_cb[in.src[2].id]) ? in.src[2].id : 0xFFFFu;
-                    if (r0 != 0xFFFFu && r1 != 0xFFFFu && r0 != r1) { if (peer[r1] == 0xFFFFu) peer[r1] = r0; if (peer[r0] == 0xFFFFu) peer[r0] = r1; }
-                    if (r0 != 0xFFFFu && r2 != 0xFFFFu && r0 != r2) { if (peer[r2] == 0xFFFFu) peer[r2] = r0; if (peer[r0] == 0xFFFFu) peer[r0] = r2; }
-                    if (r1 != 0xFFFFu && r2 != 0xFFFFu && r1 != r2) { if (peer[r2] == 0xFFFFu) peer[r2] = r1; if (peer[r1] == 0xFFFFu) peer[r1] = r2; }
+                    auto add_p = [&](uint16_t a, uint16_t b) {
+                        if (a == 0xFFFFu || b == 0xFFFFu || a == b) return;
+                        if (peer[a] == 0xFFFFu) peer[a] = b; else if (peer[a] != b && peer2[a] == 0xFFFFu) peer2[a] = b;
+                        if (peer[b] == 0xFFFFu) peer[b] = a; else if (peer[b] != a && peer2[b] == 0xFFFFu) peer2[b] = a;
+                    };
+                    add_p(r0, r1); add_p(r0, r2); add_p(r1, r2);
                 }
             }
         }
 
-        // Optional RDNA SGPR param/ctaid/uniform-SALU caching & direct tid.x/y/z binding
+        // Optional RDNA SGPR param/ctaid/ntid/uniform-SALU caching & direct tid.x/y/z binding
         if (use_sg_params && nbb <= 44u) {
             bool bb0_pred = false;
             for (uint32_t ri = 0; ri < rpo_n; ++ri) if (bs_get(succ[rpo[ri]], 0)) { bb0_pred = true; break; }
@@ -1559,13 +2046,16 @@ struct PtxIr {
                             uint16_t sr = in.src[0].id;
                             if (tid_reg && sr <= SR_TID_Z && tid_reg[sr]) preg[d] = tid_reg[sr];
                             else if (ctaid_sg && sr >= SR_CTAID_X && sr <= SR_CTAID_Z && ctaid_sg[sr - SR_CTAID_X]) param_sg[d] = ctaid_sg[sr - SR_CTAID_X];
-                        } else if (sg < 84u && !is_64(in.ty) && !is_64(vty[d]) &&
+                            else if (sr >= SR_NTID_X && sr <= SR_NTID_Z && sg < 84u) param_sg[d] = uint8_t(sg++);
+                        } else if (sg < 84u && !is_64(in.ty) && !is_64(vty[d]) && !is_f(in.ty) && in.ty != T_PRED &&
                                    in.src[0].kind == OK_REG && !in.src[0].neg && param_sg[in.src[0].id]) {
-                            if ((in.op == OP_SHL || (in.op == OP_SHR && !is_sgn(in.ty))) &&
-                                in.src[1].kind == OK_IMM32 && !in.src[1].neg && in.src[1].lo < 32u)
+                            bool s1_sg = (in.nsrc > 1 && in.src[1].kind == OK_REG && !in.src[1].neg && param_sg[in.src[1].id]);
+                            bool s1_im = (in.nsrc > 1 && in.src[1].kind == OK_IMM32 && !in.src[1].neg);
+                            if ((in.op == OP_SHL || (in.op == OP_SHR && !is_sgn(in.ty))) && s1_im && in.src[1].lo < 32u)
                                 param_sg[d] = uint8_t(sg++);
-                            else if (in.op == OP_MUL && in.sub == MUL_LO && !is_f(in.ty) &&
-                                     in.src[1].kind == OK_REG && !in.src[1].neg && param_sg[in.src[1].id])
+                            else if (in.op == OP_MUL && in.sub == MUL_LO && s1_sg)
+                                param_sg[d] = uint8_t(sg++);
+                            else if ((in.op == OP_ADD || in.op == OP_SUB || in.op == OP_AND || in.op == OP_OR || in.op == OP_XOR) && (s1_sg || s1_im))
                                 param_sg[d] = uint8_t(sg++);
                         }
                     }
@@ -1576,12 +2066,12 @@ struct PtxIr {
         // Identify single-def/single-use SETP predicates guaranteed to fuse into HW pred (need no GPR)
         uint64_t fused_p[VREG_WORDS];
         for (uint32_t w = 0; w < nw; ++w) fused_p[w] = 0;
-        if (clobbers_pred) {
+        if (use_pred_fuse) {
             for (uint32_t ri = 0; ri < rpo_n; ++ri) {
                 uint32_t b = rpo[ri];
                 for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
                     const Inst& in = inst[i];
-                    if (in.op == OP_SETP && in.pred_vid == 0xFFFFu && can_fuse_setp(i, bb_end[b], clobbers_pred))
+                    if (in.op == OP_SETP && in.pred_vid == 0xFFFFu && can_fuse_setp(i, bb_end[b], use_cb_params))
                         bs_set(fused_p, in.dst.id);
                 }
             }
@@ -1616,8 +2106,9 @@ struct PtxIr {
             qord[j + 1] = kq;
         }
         for (uint32_t i = 0; i < nquad; ++i) {
-            uint16_t ld = q_mem[qord[i]][0];
-            if (!alloc_blk(iv_s[ld], iv_e[ld], 4u, 4u, q_mem[qord[i]])) return false;
+            uint16_t qi = qord[i], ld = q_mem[qi][0];
+            uint32_t vw = q_w[qi];
+            if (!alloc_blk(iv_s[ld], iv_e[ld], vw, vw == 4u ? 4u : 1u, q_mem[qi])) return false;
         }
 
         // 2) Linear scan over scalar (w=1) and 64-bit pair (w=2) intervals, backfilling around blocks
@@ -1638,12 +2129,32 @@ struct PtxIr {
             uint16_t v = ord[i], s = iv_s[v], e = iv_e[v];
             uint32_t w = is_64(vty[v]) ? 2u : 1u;
             uint32_t r0 = (base_reg + w - 1u) & ~(w - 1u);
-            uint32_t want_par = (w == 1u && peer[v] != 0xFFFFu && preg[peer[v]] >= base_reg) ? ((preg[peer[v]] ^ 1u) & 1u) : 2u;
+            uint32_t avoid_b4 = 0u, want_par = 2u;
+            if (w == 1u) {
+                uint32_t p1 = (peer[v] != 0xFFFFu && preg[peer[v]] >= base_reg) ? preg[peer[v]] : 0xFFFFu;
+                uint32_t p2 = (peer2[v] != 0xFFFFu && preg[peer2[v]] >= base_reg) ? preg[peer2[v]] : 0xFFFFu;
+                if (p1 != 0xFFFFu) avoid_b4 |= (1u << (p1 & 3u));
+                if (p2 != 0xFFFFu) avoid_b4 |= (1u << (p2 & 3u));
+                if (p1 != 0xFFFFu && (p2 == 0xFFFFu || ((p1 ^ p2) & 1u) == 0u)) want_par = (p1 ^ 1u) & 1u;
+                else if (p1 == 0xFFFFu && p2 != 0xFFFFu) want_par = (p2 ^ 1u) & 1u;
+            }
             uint32_t chosen = 0xFFFFu;
-            for (uint32_t pass = 0; pass < (want_par < 2u ? 2u : 1u) && chosen == 0xFFFFu; ++pass) {
-                uint32_t rlim = (pass == 0u && want_par < 2u && max_reg > r0) ? max_reg : max_phys;
+            // Accumulator register coalescing: reuse dying FMA src[2] register when live intervals meet at s
+            if (w == 1u && coal[v] != 0xFFFFu) {
+                uint16_t cv = coal[v];
+                uint32_t cr = preg[cv];
+                if (cr >= base_reg && cr < max_phys && !param_sg[cv] && q_lead[cv] == 0xFFFFu &&
+                    reg_end[cr] == uint16_t(s + 1u)) {
+                    bool ok = true;
+                    for (uint32_t k = 0; k < nblk && ok; ++k)
+                        if (cr < uint32_t(blk_r[k]) + blk_w[k] && cr + 1u > uint32_t(blk_r[k]) && s <= blk_e[k] && e >= blk_s[k]) ok = false;
+                    if (ok) chosen = cr;
+                }
+            }
+            for (uint32_t pass = 0; pass < (avoid_b4 ? 2u : 1u) && chosen == 0xFFFFu; ++pass) {
+                uint32_t rlim = (pass == 0u && avoid_b4 && max_reg > r0) ? max_reg : max_phys;
                 for (uint32_t r = r0; r + w <= rlim; r += w) {
-                    if (pass == 0u && want_par < 2u && (r & 1u) != want_par) continue;
+                    if (pass == 0u && ((want_par < 2u && (r & 1u) != want_par) || (avoid_b4 & (1u << (r & 3u))))) continue;
                     bool ok = true;
                     for (uint32_t k = 0; k < w; ++k) if (reg_end[r + k] > s) { ok = false; break; }
                     for (uint32_t k = 0; k < nblk && ok; ++k)

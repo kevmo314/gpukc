@@ -95,7 +95,7 @@ int main() {
         std::vector<uint8_t> ptx(size_t(f.tellg())); f.seekg(0);
         f.read(reinterpret_cast<char*>(ptx.data()), ptx.size());
         std::vector<uint8_t> out(16384);
-        GpukcKernelJob job = {0, uint32_t(ptx.size())}; GpukcKernelResult res{};
+        GpukcKernelJob job = {0, uint32_t(ptx.size()), 0}; GpukcKernelResult res{};
         gpukc_compile_batch(ctx, tgt, ptx.data(), ptx.size(), &job, 1, out.data(), out.size(), &res, nullptr);
         std::vector<uint8_t> cubin(gpukc_cubin_size(&res));
         gpukc_wrap_cubin(tgt, out.data() + res.output_offset, &res, cubin.data(), cubin.size());

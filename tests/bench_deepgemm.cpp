@@ -164,7 +164,7 @@ int main() {
 
     // 1. Compile deepgemm_tile via gpukc on GPU
     std::vector<uint8_t> code(32768);
-    GpukcKernelJob job = {0, uint32_t(ptx_str.size())};
+    GpukcKernelJob job = {0, uint32_t(ptx_str.size()), 0};
     GpukcKernelResult res{};
     if (gpukc_compile_batch(ctx, tgt, reinterpret_cast<const uint8_t*>(ptx_str.data()), ptx_str.size(), &job, 1, code.data(), code.size(), &res, nullptr) != GPUKC_OK ||
         res.status != GPUKC_OK) {
@@ -280,7 +280,7 @@ int main() {
         const uint32_t ks[8] = {128, 256, 512, 1024, 1536, 2048, 4096, 7168};
         for (uint32_t i = 0; i < BATCH; ++i) {
             std::string s = specialize_ptx(ptx_str, i, ms[i & 7], ns[(i >> 3) & 7], ks[(i >> 6) & 7]);
-            jobs[i] = {uint32_t(in_buf.size()), uint32_t(s.size())};
+            jobs[i] = {uint32_t(in_buf.size()), uint32_t(s.size()), 0};
             in_buf.insert(in_buf.end(), s.begin(), s.end());
         }
         std::vector<uint8_t> out_buf(size_t(BATCH) * 8192);
