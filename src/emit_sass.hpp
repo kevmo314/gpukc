@@ -5,13 +5,16 @@ namespace gpukc {
 
 struct SassEmitter {
     static constexpr uint32_t UR_SLOTS = 12u;
+    static constexpr uint32_t MAX_PIN_DESC = 24u;
     struct VUr { uint16_t vid; uint8_t ur, valid; uint32_t delta; };
     uint64_t* buf;
     uint32_t  cap, len, pred_vid, p1_vid, p2_vid, cur_guard, n_patch, arch, last_ffma, last_wgmma, r0_imm_v, patch_pos[1024];
     uint16_t  r_ready[256], p_ready[7], cyc, patch_bb[1024], ur_a[UR_SLOTS], ur_b[UR_SLOTS];
     VUr       vur[8];
     uint8_t   wbar[256], rbar[256], r_cls[256], wb_cnt[4], next_bar, wbar_live, rbar_live, lds_wb_mask, last_wb, wb_pair;
-    uint8_t   yield_thr, reuse_off, bar_conv, hgmma_st, ldg_cache, wb_pol, ldg_st, sts_st, rb_split, no_add64_b, mem_yield, p_lru, n_ur_pin, ur_rr, vur_rr, n_pbase, pbase_ur[5];
+    uint8_t   yield_thr, reuse_off, bar_conv, hgmma_st, ldg_cache, wb_pol, ldg_st, sts_st, rb_split, no_add64_b, mem_yield, p_lru, n_ur_pin, n_pin_desc, ur_rr, vur_rr, n_pbase, pbase_ur[5];
+    uint8_t   pin_ai[MAX_PIN_DESC], pin_bi[MAX_PIN_DESC];
+    uint32_t  pin_ad[MAX_PIN_DESC], pin_bd[MAX_PIN_DESC];
     uint16_t  pbase_v[5];
     bool      ov, r0_imm_ok, bb_had_bar, bb_had_wsync, has_skip_br, bar_vscnt;
     GpukcStatus st;
@@ -1090,7 +1093,19 @@ struct SassEmitter {
                 } else {
                     uint32_t slot = UR_SLOTS;
                     if (in.src[0].kind == OK_IMM32 && in.src[1].kind == OK_IMM32) {
-                        slot = in.src[0].id;
+                        uint32_t p = in.src[0].id;
+                        if (p < n_ur_pin) {
+                            slot = p;
+                        } else {
+                            uint32_t dyn = UR_SLOTS - n_ur_pin;
+                            slot = n_ur_pin + (ur_rr++ % dyn);
+                            uint32_t ur = 4u + slot * 4u, lu = 0xFFFFFFFFu;
+                            ur_a[slot] = ur_b[slot] = 0xFFFFu;
+                            kill_vur_ur(uint8_t(ur)); kill_vur_ur(uint8_t(ur + 2u));
+                            lu = s_uiadd3_64(ur,      pbase_ur[pin_ai[p]], pin_ad[p]);
+                            lu = s_uiadd3_64(ur + 2u, pbase_ur[pin_bi[p]], pin_bd[p]);
+                            finish_ur_desc(lu, 8u);
+                        }
                     } else {
                         uint16_t va = (in.src[0].kind == OK_REG) ? in.src[0].id : 0xFFFFu;
                         uint16_t vb = (in.src[1].kind == OK_REG) ? in.src[1].id : 0xFFFFu;
@@ -1194,14 +1209,12 @@ struct SassEmitter {
         ir.opt_pipeline_loops(8u);
         buf = reinterpret_cast<uint64_t*>(out_bytes);
         cap = out_cap_bytes >> 3; len = 0; ov = false; st = GPUKC_OK; arch = target_arch;
-        pred_vid = 0xFFFFu; p1_vid = p2_vid = 0xFFFFu; p_lru = 0; cur_guard = 7u; n_patch = 0; last_ffma = 0xFFFFFFFFu; last_wgmma = 0xFFFFFFFFu; n_ur_pin = 0; ur_rr = 0; vur_rr = 0; n_pbase = 0;
+        pred_vid = 0xFFFFu; p1_vid = p2_vid = 0xFFFFu; p_lru = 0; cur_guard = 7u; n_patch = 0; last_ffma = 0xFFFFFFFFu; last_wgmma = 0xFFFFFFFFu; n_ur_pin = 0; n_pin_desc = 0; ur_rr = 0; vur_rr = 0; n_pbase = 0;
         for (uint32_t s = 0; s < UR_SLOTS; ++s) ur_a[s] = ur_b[s] = 0xFFFFu;
         for (uint32_t i = 0; i < 8u; ++i) vur[i].valid = 0;
         r0_imm_ok = false; bb_had_bar = false; bb_had_wsync = false; has_skip_br = false;
         bar_vscnt = ir.bar_needs_vscnt();
         // Pre-plan BB0 UR pinning for loop-invariant WGMMA (base + imm32) descriptor pairs & drop dead GPR adds
-        uint8_t pin_ai[UR_SLOTS] = {}, pin_bi[UR_SLOTS] = {};
-        uint32_t pin_ad[UR_SLOTS] = {}, pin_bd[UR_SLOTS] = {};
         if (ir.has_wgmma && is_sm90() && ir.nbb > 1u) {
             bool bb0_pred = false;
             for (uint32_t r2 = 0; r2 < ir.rpo_n; ++r2) if (PtxIr::bs_get(ir.succ[ir.rpo[r2]], 0)) { bb0_pred = true; break; }
@@ -1250,12 +1263,12 @@ struct SassEmitter {
                         if (!resolve_bb0(va, ba, da) || !resolve_bb0(vb, bb_v, db)) continue;
                         int ia = get_pb(ba), ib = get_pb(bb_v);
                         if (ia < 0 || ib < 0) continue;
-                        uint32_t slot = UR_SLOTS;
-                        for (uint32_t p = 0; p < n_ur_pin; ++p)
+                        uint32_t slot = MAX_PIN_DESC;
+                        for (uint32_t p = 0; p < n_pin_desc; ++p)
                             if (pin_ai[p] == uint8_t(ia) && pin_ad[p] == da && pin_bi[p] == uint8_t(ib) && pin_bd[p] == db) { slot = p; break; }
-                        if (slot == UR_SLOTS) {
-                            if (n_ur_pin >= UR_SLOTS) continue;
-                            slot = n_ur_pin++;
+                        if (slot == MAX_PIN_DESC) {
+                            if (n_pin_desc >= MAX_PIN_DESC) continue;
+                            slot = n_pin_desc++;
                             pin_ai[slot] = uint8_t(ia); pin_ad[slot] = da;
                             pin_bi[slot] = uint8_t(ib); pin_bd[slot] = db;
                         }
@@ -1263,7 +1276,8 @@ struct SassEmitter {
                         wg.src[1] = {OK_IMM32, 0, uint16_t(slot), 0, 0};
                     }
                 }
-                if (n_ur_pin > 0u) {
+                n_ur_pin = (n_pin_desc <= UR_SLOTS) ? n_pin_desc : uint8_t(UR_SLOTS - 2u);
+                if (n_pin_desc > 0u) {
                     ir.count_use_def();
                     for (uint32_t r2 = 0; r2 < ir.rpo_n; ++r2) {
                         uint32_t b2 = ir.rpo[r2]; bool dead = false;
