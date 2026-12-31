@@ -140,9 +140,9 @@ struct PtxIr {
     }
     HD_FAST static bool inst_clobbers_pred(const Inst& in, bool is_sass) {
         if (in.pred_vid != 0xFFFFu) return true;
-        if (in.op == OP_SETP || in.op == OP_SELP || in.op == OP_BRA || in.op == OP_RET || in.op == OP_BAR || in.op == OP_SHFL || in.op == OP_BFE || in.op == OP_BFI) return true;
+        if (in.op == OP_SETP || in.op == OP_SELP || in.op == OP_BRA || in.op == OP_RET || (!is_sass && in.op == OP_BAR) || in.op == OP_SHFL || in.op == OP_BFE || in.op == OP_BFI) return true;
         if ((in.op == OP_SHL || in.op == OP_SHR) && in.src[1].kind != OK_IMM32) return true;
-        if ((in.op == OP_ADD || in.op == OP_SUB) && is_64(in.ty) && !is_f(in.ty)) return true;
+        if (!is_sass && (in.op == OP_ADD || in.op == OP_SUB) && is_64(in.ty) && !is_f(in.ty)) return true;
         if ((in.op == OP_MAD || in.op == OP_FMA || (!is_sass && in.op == OP_MUL)) && !is_f(in.ty) &&
             (in.sub == MUL_WIDE || (!is_sass && in.sub == MUL_HI))) return true;
         if ((in.op == OP_DIV || in.op == OP_REM) && (!is_f(in.ty) || !is_sass)) return true;
@@ -973,6 +973,8 @@ struct PtxIr {
             for (uint32_t i = 0; i < n; ++i)
                 if (inst[rs + i].op == OP_WGMMA && inst[rs + i].sub == 2u) wg_wait = i;
         bool wg_post = (wg_wait != 0xFFFFFFFFu && n - 1u - wg_wait >= 4u);
+        static constexpr uint16_t WB_M[4] = {10, 25, 22, 0};
+        uint16_t wb_lo = WB_M[(tune_flags >> 21) & 3u];
         for (uint32_t i = 0; i < n; ++i) {
             adj[i][0] = adj[i][1] = raw_e[i][0] = raw_e[i][1] = 0; indeg[i] = est[i] = rem_use[i] = 0;
             const Inst& in = inst[rs + i];
@@ -981,7 +983,7 @@ struct PtxIr {
             if (term_pred != 0xFFFFu && in.dst.kind == OK_REG && in.dst.id == term_pred) tp_idx = i;
             uint16_t lboost = (smode == 1u && is_ld[i]) ? 12u : 0u;
             uint16_t pboost = (smode != 2u && in.op == OP_LD_PARAM) ? 24u : 0u;
-            uint16_t wboost = (in.op == OP_WGMMA && in.sub != 2u) ? (wg_post ? 64u : 10u) : 0u;
+            uint16_t wboost = (in.op == OP_WGMMA && in.sub != 2u) ? (wg_post ? 64u : wb_lo) : 0u;
             h[i] = uint16_t(lat[i] + lboost + pboost + wboost);
         }
         auto add_edge = [&](uint32_t a, uint32_t b, bool raw_ld) {
@@ -1009,7 +1011,11 @@ struct PtxIr {
                 uint8_t mj = inst_rw(inst[rs + j], rdj, wrj, nrdj, nwrj);
                 bool raw = false, dep = false;
                 if (wgi && (inst[rs + i].op == OP_WGMMA || inst[rs + j].op == OP_WGMMA) &&
-                    touches_wg(inst[rs + j], rdj, nrdj, wrj, nwrj)) dep = true;
+                    touches_wg(inst[rs + j], rdj, nrdj, wrj, nwrj)) {
+                    const Inst &wi = inst[rs + i], &wj = inst[rs + j];
+                    if (!(wi.op == OP_WGMMA && wj.op == OP_WGMMA && wi.sub >= 3u && wj.sub >= 3u && wi.flags != wj.flags))
+                        dep = true;
+                }
                 for (uint8_t a = 0; a < nwri && !raw; ++a)
                     for (uint8_t b = 0; b < nrdj; ++b) if (wri[a] == rdj[b]) { raw = true; break; }
                 if (!raw && !dep) {
@@ -1067,13 +1073,19 @@ struct PtxIr {
         }
         // Forward list scheduling with live-load pressure throttle
         static constexpr uint16_t S_LIM_R[4] = {10, 6, 12, 16}, G_LIM_R[4] = {12, 8, 12, 20};
-        static constexpr uint16_t S_LIM_S[4] = {6, 10, 12, 16}, G_LIM_S[4] = {8, 12, 12, 20};
+        static constexpr uint16_t S_LIM_S[4] = {6, 10, 12, 16}, G_LIM_S[4] = {8, 12, 16, 24};
         uint32_t ilvl = (tune_flags >> 2) & 3u;
         uint16_t lim_s = is_sass ? S_LIM_S[ilvl] : S_LIM_R[ilvl];
         uint16_t lim_g = is_sass ? G_LIM_S[ilvl] : G_LIM_R[ilvl];
+        bool alt_wg = has_wgmma && (((tune_flags >> 23) & 1u) == 0);
+        uint8_t last_wg_g = 0xFFu;
         uint64_t rdy[2] = {0, 0};
         for (uint32_t i = 0; i < n; ++i) if (!indeg[i]) rdy[i >> 6] |= (1ull << (i & 63u));
         uint16_t cur = 0, inflight_g = 0, inflight_s = 0, prev_setp_d = 0xFFFFu;
+        bool prev_add64 = false;
+        auto is_badd64 = [](const Inst& x) -> bool {
+            return x.pred_vid == 0xFFFFu && (x.op == OP_ADD || x.op == OP_SUB) && is_64(x.ty) && !is_f(x.ty) && x.dst.kind == OK_REG;
+        };
         for (uint32_t step = 0; step < n; ++step) {
             uint32_t pick = 0xFFFFFFFFu;
             // Keep setp -> combined setp.{and,or,xor} adjacent so hardware pred fusion never breaks
@@ -1088,6 +1100,17 @@ struct PtxIr {
                     }
                 }
             }
+            // Cluster ready independent 64-bit int ADD/SUB on SASS so P3..P6 carry-batching hides carry latency
+            if (pick == 0xFFFFFFFFu && is_sass && prev_add64 && !((tune_flags >> 25) & 1u)) {
+                for (uint32_t w = 0; w < 2u; ++w) {
+                    uint64_t m = rdy[w];
+                    while (m) {
+                        uint32_t b = ctz64(m); m &= m - 1;
+                        uint32_t i = (w << 6) | b;
+                        if (est[i] <= cur && is_badd64(inst[rs + i]) && (pick == 0xFFFFFFFFu || h[i] > h[pick])) pick = i;
+                    }
+                }
+            }
             bool thr_s = (inflight_s >= lim_s), thr_g = (inflight_g >= lim_g);
             auto try_pick = [&](bool only_ready_now, bool skip_thr) -> uint32_t {
                 uint32_t bp = 0xFFFFFFFFu;
@@ -1098,10 +1121,18 @@ struct PtxIr {
                         uint32_t i = (w << 6) | b;
                         if (skip_thr && is_ld[i] && ((!(is_ld[i] & 0x80u) && thr_s) || ((is_ld[i] & 0x80u) && thr_g))) continue;
                         if (only_ready_now && est[i] > cur) continue;
-                        if (bp == 0xFFFFFFFFu ||
-                            (!only_ready_now && est[i] < est[bp]) ||
-                            ((only_ready_now || est[i] == est[bp]) && (h[i] > h[bp] || (h[i] == h[bp] && i < bp))))
-                            bp = i;
+                        bool better = (bp == 0xFFFFFFFFu);
+                        if (!better) {
+                            bool wg_both = alt_wg && last_wg_g != 0xFFu &&
+                                           inst[rs + i].op == OP_WGMMA && inst[rs + i].sub >= 3u &&
+                                           inst[rs + bp].op == OP_WGMMA && inst[rs + bp].sub >= 3u;
+                            if (wg_both && (inst[rs + i].flags != last_wg_g) != (inst[rs + bp].flags != last_wg_g))
+                                better = (inst[rs + i].flags != last_wg_g);
+                            else
+                                better = (!only_ready_now && est[i] < est[bp]) ||
+                                         ((only_ready_now || est[i] == est[bp]) && (h[i] > h[bp] || (h[i] == h[bp] && i < bp)));
+                        }
+                        if (better) bp = i;
                     }
                 }
                 return bp;
@@ -1114,6 +1145,8 @@ struct PtxIr {
             rdy[pick >> 6] &= ~(1ull << (pick & 63u));
             order[step] = uint8_t(pick);
             const Inst& pi = inst[rs + pick];
+            if (pi.op == OP_WGMMA && pi.sub >= 3u) last_wg_g = uint8_t(pi.flags);
+            prev_add64 = is_badd64(pi);
             prev_setp_d = (pi.op == OP_SETP && pi.pred_vid == 0xFFFFu && pi.dst.kind == OK_REG) ? pi.dst.id : 0xFFFFu;
             if (is_ld[pick] && rem_use[pick]) {
                 uint16_t cnt = uint16_t(is_ld[pick] & 0x7Fu);
@@ -1503,12 +1536,13 @@ struct PtxIr {
                 if (!pat1 && !pat2) continue;
 
                 uint32_t u_eff = U;
+                uint32_t u_ld = (unroll_override(2u) == 4u) ? 4u : 2u;
                 Inst body[56], ptr_adds[2];
                 uint16_t ptr_v[2] = {}; uint32_t ptr_stride[2] = {}, ptr_idx[2] = {}, n_ptr = 0, n_ld = 0;
                 uint32_t nbody = 0; bool ok = true;
                 uint16_t bnd_r = (pat2 && sp.src[1].kind == OK_REG) ? sp.src[1].id : 0xFFFFu;
                 if (bnd_r == iv) continue;
-                // Detect optional strided read-only global load pointers (SASS only, 2x unroll to preserve occupancy)
+                // Detect optional strided read-only global load pointers (SASS only, 2x or 4x unroll)
                 if (target_arch >= GPUKC_TARGET_SM75 && !has_wgmma && pat2 && !is_sgn(sp.ty)) {
                     for (uint32_t i = bs; i + 1u < be; ++i) {
                         const Inst& in = inst[i];
@@ -1531,7 +1565,7 @@ struct PtxIr {
                         uint32_t pi = 0xFFFFFFFFu;
                         for (uint32_t p = 0; p < n_ptr; ++p) if (ptr_v[p] == in.src[0].id) { pi = p; break; }
                         if (pi == 0xFFFFFFFFu || i >= ptr_idx[pi] || int32_t(in.src[0].lo) < 0 ||
-                            uint64_t(in.src[0].lo) + ptr_stride[pi] > 0x7FFFFFu || n_ld >= 8u) { ok = false; break; }
+                            uint64_t(in.src[0].lo) + uint64_t(u_ld - 1u) * ptr_stride[pi] > 0x7FFFFFu || n_ld >= 8u) { ok = false; break; }
                         n_ld++;
                     } else if (!is_pure_alu_op(in.op)) { ok = false; break; }
                     inst_rw(in, rd, wr, nrd, nwr);
@@ -1546,7 +1580,7 @@ struct PtxIr {
                     body[nbody++] = in;
                 }
                 if (n_ld > 0u) {
-                    u_eff = 2u;
+                    u_eff = u_ld;
                     for (uint32_t p = 0; p < n_ptr && ok; ++p) {
                         uint32_t u_in = 0;
                         for (uint32_t j = 0; j < nbody; ++j) if (body[j].op == OP_LD_GLOBAL && body[j].src[0].id == ptr_v[p]) u_in++;
@@ -1594,11 +1628,20 @@ struct PtxIr {
                     }
                     if (!pre_use && in_u == use_cnt[dv] && nloc < 24u) loc_v[nloc++] = dv;
                 }
-                bool do_ren = (nloc > 0u && nvreg + nloc * u_eff <= MAX_VREGS);
+                bool pp2 = (n_ld > 0u && u_eff > 2u && ((tune_flags >> 9) & 3u) != 2u);
+                uint32_t nbanks = pp2 ? 2u : u_eff;
+                bool do_ren = (nloc > 0u && nvreg + nloc * nbanks <= MAX_VREGS);
+                uint16_t rbank[2][24] = {};
+                if (do_ren && pp2)
+                    for (uint32_t bk = 0; bk < 2u; ++bk)
+                        for (uint32_t m = 0; m < nloc; ++m) rbank[bk][m] = alloc_vreg(vty[loc_v[m]]);
                 auto emit_unroll_body = [&](uint16_t bb_id) {
                     for (uint32_t u = 0; u < u_eff; ++u) {
                         uint16_t rmap[24] = {};
-                        if (do_ren) for (uint32_t m = 0; m < nloc; ++m) rmap[m] = alloc_vreg(vty[loc_v[m]]);
+                        if (do_ren) {
+                            if (pp2) for (uint32_t m = 0; m < nloc; ++m) rmap[m] = rbank[u & 1u][m];
+                            else     for (uint32_t m = 0; m < nloc; ++m) rmap[m] = alloc_vreg(vty[loc_v[m]]);
+                        }
                         for (uint32_t j = 0; j < nbody; ++j) {
                             Inst x = body[j];
                             if (n_ld > 0u && x.op == OP_LD_GLOBAL) {
@@ -2034,14 +2077,17 @@ struct PtxIr {
                             }
                         }
                         bool any_e = false;
+                        uint32_t n_spl32 = 0;
                         for (uint32_t v = 0; v < orig_nv; ++v) {
                             if (!b_dcnt[v] || (b_flg[v] & 1u) || param_cb[v] || in_wg(uint16_t(v))) continue;
                             bool lo = bs_get(live_out[b], v), li = bs_get(live_in[b], v);
                             if (vty[v] == T_PRED) {
                                 if (def_cnt[v] > 1u && (!lo || b_dcnt[v] >= 2u)) { b_flg[v] |= 4u; any_e = true; }
                             } else if (target_arch >= GPUKC_TARGET_SM75 && nvreg + 64u < MAX_VREGS) {
-                                bool ok_s = (is_64(vty[v]) && b_dcnt[v] >= 2u) ||
+                                bool split_loop32 = (((tune_flags >> 26) & 1u) != 0) && !has_wgmma && !li && !lo && b_dcnt[v] >= 3u && n_spl32 < 4u;
+                                bool ok_s = (is_64(vty[v]) && b_dcnt[v] >= 2u) || split_loop32 ||
                                             (!has_backedge && !has_wgmma && (b_dcnt[v] >= 2u || ((b_flg[v] & 2u) && !lo)));
+                                if (split_loop32) n_spl32++;
                                 if (ok_s) { b_flg[v] |= 4u; any_e = true; }
                                 else if (!lo && !li && def_cnt[v] > b_dcnt[v]) { b_flg[v] |= 8u; any_e = true; }
                             } else if (!lo && !li && def_cnt[v] > b_dcnt[v] && nvreg + 64u < MAX_VREGS) {
@@ -2071,6 +2117,132 @@ struct PtxIr {
                                 }
                             }
                         }
+                    }
+                    // Dead intra-BB OP_MOV cleanup (using live_out) + SASS 3-input IADD3 fusion
+                    for (uint32_t ri = 0; ri < rpo_n; ++ri) {
+                        uint32_t b = rpo[ri], bs = bb_start[b], be = bb_end[b];
+                        bool chg_b = false;
+                        for (uint32_t i = bs; i < be; ++i) {
+                            Inst& in = inst[i];
+                            if (in.op == OP_MOV && in.pred_vid == 0xFFFFu && in.dst.kind == OK_REG &&
+                                in.dst.id < nvreg && !in_wg(in.dst.id)) {
+                                uint16_t dv = in.dst.id;
+                                bool live_aft = (dv < orig_nv && bs_get(live_out[b], dv));
+                                bool rd_aft = false, wr_kill = false;
+                                for (uint32_t j = i + 1u; j < be; ++j) {
+                                    inst_rw(inst[j], rd, wr, nrd, nwr);
+                                    for (uint8_t k = 0; k < nrd; ++k) if (rd[k] == dv) { rd_aft = true; break; }
+                                    if (rd_aft) break;
+                                    for (uint8_t k = 0; k < nwr; ++k) if (wr[k] == dv && inst[j].pred_vid == 0xFFFFu) { wr_kill = true; break; }
+                                    if (wr_kill) break;
+                                }
+                                if (!rd_aft && (wr_kill || !live_aft)) { in.op = OP_NOP; chg_b = true; continue; }
+                            }
+                            if (target_arch >= GPUKC_TARGET_SM75 && in.op == OP_ADD && in.pred_vid == 0xFFFFu &&
+                                !is_64(in.ty) && !is_f(in.ty) && in.nsrc == 2u && in.dst.kind == OK_REG &&
+                                in.src[0].kind == OK_REG && in.src[1].kind == OK_REG && !in.src[0].neg && !in.src[1].neg &&
+                                in.src[0].id != in.src[1].id && !param_cb[in.src[0].id] && !param_cb[in.src[1].id]) {
+                                for (int32_t k = int32_t(i) - 1; k >= int32_t(bs); --k) {
+                                    Inst& pk = inst[k];
+                                    if (pk.op != OP_ADD || pk.pred_vid != 0xFFFFu || is_64(pk.ty) || is_f(pk.ty) ||
+                                        pk.nsrc != 2u || pk.dst.kind != OK_REG || pk.src[0].kind != OK_REG || pk.src[0].neg ||
+                                        pk.src[1].neg || (pk.src[1].kind != OK_IMM32 && pk.src[1].kind != OK_REG)) continue;
+                                    uint16_t tv = pk.dst.id;
+                                    if (tv != in.src[0].id && tv != in.src[1].id) continue;
+                                    if (param_cb[tv] || in_wg(tv) || param_cb[pk.src[0].id] ||
+                                        (pk.src[1].kind == OK_REG && param_cb[pk.src[1].id])) continue;
+                                    uint16_t oth = (tv == in.src[0].id) ? in.src[1].id : in.src[0].id;
+                                    bool ok = true;
+                                    for (uint32_t m = uint32_t(k) + 1u; m < i && ok; ++m) {
+                                        inst_rw(inst[m], rd, wr, nrd, nwr);
+                                        for (uint8_t j = 0; j < nrd; ++j) if (rd[j] == tv) ok = false;
+                                        for (uint8_t j = 0; j < nwr; ++j)
+                                            if (wr[j] == tv || wr[j] == pk.src[0].id || (pk.src[1].kind == OK_REG && wr[j] == pk.src[1].id)) ok = false;
+                                    }
+                                    if (!ok) break;
+                                    bool t_dead = (in.dst.id == tv);
+                                    if (!t_dead) {
+                                        bool rd_aft = false, wr_kill = false;
+                                        for (uint32_t m = i + 1u; m < be; ++m) {
+                                            inst_rw(inst[m], rd, wr, nrd, nwr);
+                                            for (uint8_t j = 0; j < nrd; ++j) if (rd[j] == tv) { rd_aft = true; break; }
+                                            if (rd_aft) break;
+                                            for (uint8_t j = 0; j < nwr; ++j) if (wr[j] == tv && inst[m].pred_vid == 0xFFFFu) { wr_kill = true; break; }
+                                            if (wr_kill) break;
+                                        }
+                                        t_dead = !rd_aft && (wr_kill || !(tv < orig_nv && bs_get(live_out[b], tv)));
+                                    }
+                                    if (t_dead) {
+                                        in.src[0] = pk.src[0];
+                                        in.src[1] = pk.src[1];
+                                        in.src[2] = {OK_REG, 0, oth, 0, 0};
+                                        in.nsrc = 3u;
+                                        pk.op = OP_NOP; chg_b = true;
+                                    }
+                                    break;
+                                }
+                            } else if (target_arch >= GPUKC_TARGET_SM75 && in.op == OP_OR && in.pred_vid == 0xFFFFu &&
+                                       !is_64(in.ty) && in.ty != T_PRED && in.nsrc == 2u && in.dst.kind == OK_REG &&
+                                       in.src[0].kind == OK_REG && in.src[1].kind == OK_REG && !in.src[0].neg && !in.src[1].neg &&
+                                       in.src[0].id != in.src[1].id && !param_cb[in.src[0].id] && !param_cb[in.src[1].id]) {
+                                // Fuse (a >> 16) | (b & 0xFFFF0000) -> PRMT d, a, 0x7632, b (3 insns -> 1)
+                                auto is_dead_after = [&](uint16_t v) -> bool {
+                                    if (in.dst.id == v) return true;
+                                    for (uint32_t m = i + 1u; m < be; ++m) {
+                                        inst_rw(inst[m], rd, wr, nrd, nwr);
+                                        for (uint8_t j = 0; j < nrd; ++j) if (rd[j] == v) return false;
+                                        for (uint8_t j = 0; j < nwr; ++j) if (wr[j] == v && inst[m].pred_vid == 0xFFFFu) return true;
+                                    }
+                                    return !(v < orig_nv && bs_get(live_out[b], v));
+                                };
+                                int32_t k_shr = -1, k_and = -1;
+                                for (uint32_t s = 0; s < 2u; ++s) {
+                                    uint16_t sv = in.src[s].id;
+                                    if (in_wg(sv) || !is_dead_after(sv)) continue;
+                                    for (int32_t k = int32_t(i) - 1; k >= int32_t(bs); --k) {
+                                        const Inst& pk = inst[k];
+                                        inst_rw(pk, rd, wr, nrd, nwr);
+                                        bool wsv = false;
+                                        for (uint8_t j = 0; j < nwr; ++j) if (wr[j] == sv) wsv = true;
+                                        if (!wsv) {
+                                            bool rsv = false;
+                                            for (uint8_t j = 0; j < nrd; ++j) if (rd[j] == sv) rsv = true;
+                                            if (rsv) break;
+                                            continue;
+                                        }
+                                        if (pk.pred_vid == 0xFFFFu && pk.dst.kind == OK_REG && pk.dst.id == sv &&
+                                            pk.src[0].kind == OK_REG && !pk.src[0].neg && !param_cb[pk.src[0].id] &&
+                                            pk.src[1].kind == OK_IMM32 && !pk.src[1].neg) {
+                                            if (k_shr < 0 && pk.op == OP_SHR && !is_64(pk.ty) && !is_sgn(pk.ty) && pk.src[1].lo == 16u) k_shr = k;
+                                            else if (k_and < 0 && pk.op == OP_AND && !is_64(pk.ty) && pk.src[1].lo == 0xFFFF0000u) k_and = k;
+                                        }
+                                        break;
+                                    }
+                                }
+                                if (k_shr >= 0 && k_and >= 0) {
+                                    uint16_t va = inst[k_shr].src[0].id, vb = inst[k_and].src[0].id;
+                                    bool ok = true;
+                                    for (uint32_t m = uint32_t(k_shr) + 1u; m < i && ok; ++m) {
+                                        if (int32_t(m) == k_and) continue;
+                                        inst_rw(inst[m], rd, wr, nrd, nwr);
+                                        for (uint8_t j = 0; j < nwr; ++j) if (wr[j] == va) ok = false;
+                                    }
+                                    for (uint32_t m = uint32_t(k_and) + 1u; m < i && ok; ++m) {
+                                        if (int32_t(m) == k_shr) continue;
+                                        inst_rw(inst[m], rd, wr, nrd, nwr);
+                                        for (uint8_t j = 0; j < nwr; ++j) if (wr[j] == vb) ok = false;
+                                    }
+                                    if (ok && !(k_shr < k_and && inst[k_and].dst.id == va) && !(k_and < k_shr && inst[k_shr].dst.id == vb)) {
+                                        in.src[0] = {OK_REG, 0, va, 0, 0};
+                                        in.src[1] = {OK_IMM32, 0, 0, 0x7632u, 0};
+                                        in.src[2] = {OK_REG, 0, vb, 0, 0};
+                                        in.nsrc = 3u;
+                                        inst[k_shr].op = OP_NOP; inst[k_and].op = OP_NOP; chg_b = true;
+                                    }
+                                }
+                            }
+                        }
+                        if (chg_b) compact_bb(b);
                     }
                 }
             }
@@ -2119,6 +2291,33 @@ struct PtxIr {
         // 1d. Small if-conversion (SASS) & pure-ALU counted loop unrolling (with 1x remainder)
         if (target_arch >= GPUKC_TARGET_SM75) opt_if_convert();
         opt_unroll_alu_loops(4u);
+        // 1e. SASS pre-barrier pure-ALU loop-tail hoist (hides counter sub + setp latency behind BAR.SYNC)
+        if (target_arch >= GPUKC_TARGET_SM75 && has_barrier) {
+            for (uint32_t ri = 0; ri < rpo_n; ++ri) {
+                uint32_t b = rpo[ri], bs = bb_start[b], be = bb_end[b];
+                if (be < bs + 3u || inst[be - 1u].op != OP_BRA || inst[be - 1u].pred_vid == 0xFFFFu) continue;
+                uint32_t k = be - 1u;
+                while (k > bs && k + 3u >= be - 1u) {
+                    const Inst& prev = inst[k - 1u];
+                    if (prev.pred_vid == 0xFFFFu && prev.dst_pred == 0xFFFFu && !is_64(prev.ty) && !is_f(prev.ty) &&
+                        (prev.op == OP_ADD || prev.op == OP_SUB || (prev.op == OP_SETP && prev.src_ty == 0))) k--;
+                    else break;
+                }
+                uint32_t ntail = (be - 1u) - k;
+                if (ntail == 0u || k == bs || inst[k - 1u].op != OP_BAR || inst[k - 1u].pred_vid != 0xFFFFu) continue;
+                uint32_t bar_s = k - 1u;
+                while (bar_s > bs && (inst[bar_s - 1u].op == OP_MEMBAR || inst[bar_s - 1u].op == OP_BAR) &&
+                       inst[bar_s - 1u].pred_vid == 0xFFFFu) bar_s--;
+                uint32_t nbar = k - bar_s;
+                if (nbar <= 4u && ntail <= 4u) {
+                    Inst saved_b[4], saved_t[4];
+                    for (uint32_t j = 0; j < nbar; ++j) saved_b[j] = inst[bar_s + j];
+                    for (uint32_t j = 0; j < ntail; ++j) saved_t[j] = inst[k + j];
+                    for (uint32_t j = 0; j < ntail; ++j) inst[bar_s + j] = saved_t[j];
+                    for (uint32_t j = 0; j < nbar; ++j) inst[bar_s + ntail + j] = saved_b[j];
+                }
+            }
+        }
         // 2. Local basic-block list scheduler (WGMMA stays in-region for counter/setp hiding)
         for (uint32_t ri = 0; ri < rpo_n; ++ri) {
             uint32_t b = rpo[ri], s = bb_start[b], e = bb_end[b], cur = s;
@@ -2131,7 +2330,9 @@ struct PtxIr {
                         break;
                     cur++;
                 }
-                uint16_t tp = (cur < e && inst[cur].op == OP_BRA && inst[cur].pred_vid != 0xFFFFu) ? inst[cur].pred_vid : 0xFFFFu;
+                uint32_t tk = cur;
+                while (target_arch >= GPUKC_TARGET_SM75 && tk < e && (inst[tk].op == OP_MEMBAR || inst[tk].op == OP_BAR) && inst[tk].pred_vid == 0xFFFFu) tk++;
+                uint16_t tp = (tk < e && inst[tk].op == OP_BRA && inst[tk].pred_vid != 0xFFFFu) ? inst[tk].pred_vid : 0xFFFFu;
                 for (uint32_t p = rs; p < cur; p += 128u) {
                     uint32_t pe = (p + 128u < cur) ? (p + 128u) : cur;
                     sched_region(p, pe, pe == cur ? tp : 0xFFFFu);
