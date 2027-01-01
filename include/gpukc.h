@@ -56,7 +56,7 @@ typedef struct { uint16_t offset, size; uint8_t is_ptr, pad; } GpukcParamInfo;
 typedef struct {
     uint32_t       status, output_offset, output_bytes;
     uint32_t       num_instructions, num_regs, shared_bytes, num_barriers, error_detail;
-    uint16_t       param_bytes;
+    uint16_t       param_bytes, max_ntid_x, max_ntid_y, max_ntid_z, mbar_count;
     uint8_t        num_params, flags;
     GpukcParamInfo params[GPUKC_MAX_PARAMS];
     char           entry_name[64];

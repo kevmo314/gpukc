@@ -1139,10 +1139,13 @@ struct RdnaEmitter {
                 break;
             }
             case OP_BAR:
+                if (in.sub != 0u || in.nsrc > 1u || (in.nsrc == 1u && in.src[0].lo != 0u)) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
                 flush_all(); if (bar_vscnt) s_wait_vs(); s_barrier(); if (bar_vscnt) s_gl0_inv(); reset_alu(); break;
             case OP_MEMBAR:
-                if (in.sub == 1u) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
+                if (in.sub >= 1u) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
                 flush_all(); s_wait_vs(); s_gl0_inv(); break;
+            case OP_SETMAXNREG: case OP_ELECT: case OP_MBAR: case OP_TMA_LDG:
+                st = GPUKC_ERR_UNSUPPORTED_OP; break;
             case OP_BRA: {
                 flush_all();
                 uint32_t tb = in.src[0].id, fb = in.bb + 1u;

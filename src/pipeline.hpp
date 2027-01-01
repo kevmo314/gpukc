@@ -44,8 +44,12 @@ struct Scratch {
         res.num_barriers = ir.num_barriers;
         res.error_detail = (st == GPUKC_OK) ? 0u : ir.err_det;
         res.param_bytes = ir.param_bytes;
+        res.max_ntid_x = ir.max_ntid_x;
+        res.max_ntid_y = ir.max_ntid_y;
+        res.max_ntid_z = ir.max_ntid_z;
+        res.mbar_count = ir.mbar_count;
         res.num_params = ir.num_params;
-        res.flags = ir.has_wgmma ? 1u : 0u;
+        res.flags = uint8_t((ir.has_wgmma ? 1u : 0u) | (ir.has_tma ? 2u : 0u) | (ir.has_reg_reconfig ? 4u : 0u) | (ir.is_reqntid ? 8u : 0u));
         for (uint32_t i = 0; i < ir.num_params && i < GPUKC_MAX_PARAMS; ++i) res.params[i] = ir.params[i];
         for (uint32_t i = 0; i < 64; ++i) res.entry_name[i] = ir.entry_name[i];
         return st;

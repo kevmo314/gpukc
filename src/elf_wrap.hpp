@@ -242,6 +242,18 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
     uint32_t regs = res ? res->num_regs + 2u : 32u;
     if (regs < 8u) regs = 8u;
     if (regs > 255u) regs = 255u;
+    bool has_tma = res && ((res->flags & 2u) != 0);
+    bool has_rrc = res && ((res->flags & 4u) != 0);
+    uint32_t nt_x = res ? uint32_t(res->max_ntid_x) : 0u;
+    uint32_t nt_y = res && res->max_ntid_y ? uint32_t(res->max_ntid_y) : 1u;
+    uint32_t nt_z = res && res->max_ntid_z ? uint32_t(res->max_ntid_z) : 1u;
+    uint32_t max_ntid = nt_x ? (nt_x * nt_y * nt_z) : 0u;
+    uint32_t maxreg_attr = 0x00FFu;
+    if (has_rrc && max_ntid >= 128u) {
+        uint32_t init_r = (65536u / max_ntid) & ~7u;
+        if (init_r > 248u) init_r = 248u;
+        regs = init_r; maxreg_attr = init_r;
+    }
     uint32_t csz = res ? res->output_bytes : 0u;
     uint32_t cpad = csz ? ((csz + 127u) & ~127u) : 128u;
     uint32_t pbytes = res ? uint32_t(res->param_bytes) : 0u;
@@ -328,8 +340,20 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
         uint32_t sz_flags = ((uint32_t(res->params[i].size) & 0x3FFFu) << 18) | (0x1Fu << 12);
         kinfo.u32(sz_flags);
     }
-    // EIATTR_MAXREG_COUNT = 0xff
-    kinfo.u8(3); kinfo.u8(0x1B); kinfo.u16(0x00FF);
+    // EIATTR_MAXREG_COUNT
+    kinfo.u8(3); kinfo.u8(0x1B); kinfo.u16(uint16_t(maxreg_attr));
+    if (has_rrc) {
+        kinfo.u8(3); kinfo.u8(0x5F); kinfo.u16(0x0101u); // EIATTR_MERCURY_ISA_VERSION
+        kinfo.u8(1); kinfo.u8(0x54); kinfo.u16(0); // EIATTR_REG_RECONFIG
+    }
+    if (nt_x) {
+        kinfo.u8(4); kinfo.u8(0x05); kinfo.u16(12); // EIATTR_MAX_THREADS
+        kinfo.u32(nt_x); kinfo.u32(nt_y); kinfo.u32(nt_z);
+    }
+    if (has_tma) {
+        uint16_t mb = (res && res->mbar_count) ? res->mbar_count : 1u;
+        kinfo.u8(3); kinfo.u8(0x38); kinfo.u16(mb); // EIATTR_NUM_MBARRIERS
+    }
     if (nbar) { kinfo.u8(2); kinfo.u8(0x4C); kinfo.u8(uint8_t(nbar)); kinfo.u8(0); }
     // EIATTR_EXIT_INSTR_OFFSETS
     kinfo.u8(4); kinfo.u8(0x1C); kinfo.u16(uint16_t(exits.size() * 4u));
@@ -367,7 +391,8 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
         0x03,0x07,0x01,0x01, 0x02,0x03,0x00,0x00, 0x02,0x06,0x01,0x00,
         0x04,0x0b,0x08,0x00, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00
     };
-    if (res->flags & 1u) { comp90[2] = 1u; comp90[6] = 4u; } // sm_90a accelerator ISA
+    if (res && (res->flags & 7u)) { comp90[2] = 1u; comp90[6] = 4u; } // sm_90a accelerator ISA
+    if (has_tma) comp90[18] = 1u; // EICOMPAT_ATTR_INST_TENSORMAP_V1
     elf.align(4);
     uint64_t comp_off = elf.d.size();
     if (is_sm90) elf.raw(comp90, sizeof(comp90));
@@ -386,7 +411,7 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
     put_shdr(elf, sn_kinfo, 0x70000000, 0x40,       0, ki_off,  kinfo.d.size(),   3, 9,      4,   0);
     put_shdr(elf, sn_c0,    1,          0x42,       0, c0_off,  c0_sz,            0, 9,      4,   0);
     put_shdr(elf, sn_txt,   1,          0x06,       0, txt_off, cpad,             3, (regs << 24) | fn_sym, 128, 0);
-    if (has_shm) put_shdr(elf, sn_shm, 8, 0x43, 0, shm_off, shbytes, 0, 9, 4, 0);
+    if (has_shm) put_shdr(elf, sn_shm, 8, 0x43, 0, shm_off, shbytes, 0, 9, (is_sm90 && has_tma) ? 1024u : 128u, 0);
     if (is_sm90) put_shdr(elf, sn_comp, 0x70000086u, 0, 0, comp_off, sizeof(comp90), 0, 0, 4, 0);
 
     // Program headers (3 PHDRs, or 4 PHDRs when .nv.shared is present, matching nvcc)
