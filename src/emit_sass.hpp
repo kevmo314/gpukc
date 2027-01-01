@@ -7,16 +7,21 @@ struct SassEmitter {
     static constexpr uint32_t UR_SLOTS = 10u;
     static constexpr uint32_t MAX_PIN_DESC = 24u;
     struct VUr { uint16_t vid; uint8_t ur, valid; uint32_t delta; };
+    struct VAdd { uint16_t dst, base; uint32_t del; uint8_t valid; };
     uint64_t* buf;
     uint32_t  cap, len, pred_vid, p1_vid, p2_vid, cur_guard, n_patch, arch, last_ffma, last_wgmma, r0_imm_v, patch_pos[1024];
     uint16_t  r_ready[256], p_ready[7], cyc, patch_bb[1024], ur_a[UR_SLOTS], ur_b[UR_SLOTS];
     VUr       vur[8];
+    VAdd      vadd[16];
+    uint8_t   vadd_rr, tma_slot;
     uint8_t   wbar[256], rbar[256], r_cls[256], wb_cnt[4], next_bar, wbar_live, rbar_live, lds_wb_mask, last_wb, wb_pair;
     uint8_t   yield_thr, reuse_off, bar_conv, hgmma_st, ldg_cache, wb_pol, ldg_st, sts_st, rb_split, no_add64_b, mem_yield, p_lru, n_ur_pin, n_pin_desc, ur_rr, vur_rr, n_pbase, pbase_ur[5];
+    uint16_t  pin_bb;
+    uint64_t  pin_dom[4];
     uint8_t   pin_ai[MAX_PIN_DESC], pin_bi[MAX_PIN_DESC];
     uint32_t  pin_ad[MAX_PIN_DESC], pin_bd[MAX_PIN_DESC];
     uint16_t  pbase_v[5];
-    bool      ov, r0_imm_ok, bb_had_bar, bb_had_wsync, has_skip_br, bar_vscnt;
+    bool      ov, r0_imm_ok, bb_had_wsync, has_skip_br, bar_vscnt;
     GpukcStatus st;
 
     HD_FAST bool is_sm75() const { return arch == GPUKC_TARGET_SM75; }
@@ -30,12 +35,13 @@ struct SassEmitter {
         h = (h & 0x000001FFFFFFFFFFull) | (uint64_t(st_c & 0xFu) << 41) | ((yld ? 1ull : 0ull) << 45)
           | (uint64_t(wb & 7u) << 46) | (uint64_t(rb & 7u) << 49) | (wm << 52);
     }
-    HD_FAST void wait_rbar5() {
-        if (!(rbar_live & 0x20u)) return;
+    HD_FAST void wait_rbar_mask(uint8_t m) {
+        uint8_t live = uint8_t(rbar_live & m);
+        if (!live) return;
         uint32_t ni = ins(0x7918ull, 0ull, nullptr, 0, 0, 255, 0, 2, 0, false, false, false, false);
-        patch_ctrl(ni, 1u, 7u, 7u, 0x20u, true);
-        rbar_live &= uint8_t(~0x20u);
-        for (uint32_t i = 0; i < 256u; ++i) rbar[i] &= uint8_t(~0x20u);
+        patch_ctrl(ni, 1u, 7u, 7u, live, true);
+        rbar_live &= uint8_t(~live);
+        for (uint32_t i = 0; i < 256u; ++i) rbar[i] &= uint8_t(~live);
     }
     HD_FAST uint32_t emit_r2ur(uint32_t ur, uint32_t r) {
         uint32_t sr[1] = {r};
@@ -53,6 +59,7 @@ struct SassEmitter {
         for (uint32_t i = 0; i < 7u; ++i) p_ready[i] = 0;
         for (uint32_t s = n_ur_pin; s < UR_SLOTS; ++s) ur_a[s] = ur_b[s] = 0xFFFFu;
         for (uint32_t i = 0; i < 8u; ++i) vur[i].valid = 0;
+        for (uint32_t i = 0; i < 16u; ++i) vadd[i].valid = 0;
         for (uint32_t i = 0; i < 256u; ++i) { r_ready[i] = 0; r_cls[i] = 0; }
     }
 
@@ -178,6 +185,18 @@ struct SassEmitter {
     HD_FAST void s_s2r(uint32_t d, uint32_t sr)      { vop((uint64_t(d) << 16) | 0x7919ull, uint64_t(sr) << 8, d, 1, 255, 255, 255, 255, false); }
     HD_FAST void s_exit(uint32_t p = 7u)             { ins(0x94Dull, 0x03800000ull, nullptr, 0, p != 7u, 255, 0, 1, false, false, false, true, true, p); }
     HD_FAST void s_membar()                          { ins(0x7992ull, 0x2000ull, nullptr, 0, false, 255, 0, 1, false, false, false, true, false); }
+    HD_FAST void s_release_cluster() {
+        ins(0x7992ull, 0x8000ull, nullptr, 0, false, 255, 0, 6, false, false, false, true, false); // MEMBAR.ALL.CTA
+        ins(0x7992ull, 0xA000ull, nullptr, 0, false, 255, 0, 6, false, false, false, false, false); // MEMBAR.ALL.GPU
+        ins(0x79ABull, 0ull,      nullptr, 0, false, 255, 0, 2, false, false, false, false, false); // ERRBAR
+        ins(0x75ABull, 0ull,      nullptr, 0, false, 255, 0, 8, false, false, false, false, false); // CGAERRBAR
+    }
+    HD_FAST void ensure_warpsync(bool cond, uint32_t j_skip) {
+        if (cond && !bb_had_wsync) {
+            s_mov_imm(0, 0xFFFFFFFFu); s_warpsync(0);
+            if (j_skip == 0xFFFFFFFFu) bb_had_wsync = true;
+        }
+    }
     HD_FAST void s_fence_async_s() {
         uint32_t wm = uint32_t(rbar_live | (wbar_live & lds_wb_mask));
         if (wm & 0x0Fu) {
@@ -418,10 +437,20 @@ struct SassEmitter {
             case SR_NTID_X: case SR_NTID_Y: case SR_NTID_Z:  s_mov_cb(d, (sr - SR_NTID_X) * 4u); break;
             case SR_NCTAID_X: case SR_NCTAID_Y: case SR_NCTAID_Z: s_mov_cb(d, 0x0Cu + (sr - SR_NCTAID_X) * 4u); break;
             case SR_LANEID: s_s2r(d, 0x00u); break;
+            case SR_CLUSTER_CTARANK: if (!is_sm90()) { st = GPUKC_ERR_UNSUPPORTED_OP; break; } s_s2r(d, 0x88u); break;
             default: s_mov_imm(d, 0); break;
         }
     }
 
+    HD_FAST void emit_smem_addr(uint32_t d, uint32_t v) {
+        if (is_sm90()) {
+            s_s2r(d, 0x88u); // SR_CgaCtaId
+            s_shl_imm(d, d, 24u);
+            if (v) s_lop3_imm(d, d, v, 0xFCu);
+        } else {
+            if (!v) s_mov(d, 255); else s_mov_imm(d, v);
+        }
+    }
     HD_STAGE uint32_t load_op(const PtxIr& ir, const Opnd& o, uint32_t tmp, bool is_pred = false) {
         uint32_t r = tmp;
         if (o.kind == OK_REG) {
@@ -429,7 +458,7 @@ struct SassEmitter {
             else r = ir.preg[o.id];
         } else if (o.kind == OK_IMM32 || o.kind == OK_IMM64) { if (!o.lo && !o.neg) return 255u; s_mov_imm(tmp, o.lo); r = tmp; }
         else if (o.kind == OK_SREG) { emit_sreg(tmp, o.id); r = tmp; }
-        else if (o.kind == OK_SHARED) { uint32_t v = ir.shared[o.id].off + o.lo; if (!v) return 255u; s_mov_imm(tmp, v); r = tmp; }
+        else if (o.kind == OK_SHARED) { uint32_t v = ir.shared[o.id].off + o.lo; if (!is_sm90() && !v) return 255u; emit_smem_addr(tmp, v); r = tmp; }
         else return 255u;
         if (o.neg) {
             if (is_pred) { s_lop3_imm(tmp, r, 1u, 0x3C); return tmp; }
@@ -468,7 +497,11 @@ struct SassEmitter {
         out_off = 0; return 0;
     }
     HD uint32_t prep_saddr(const PtxIr& ir, const Opnd& m, uint32_t& out_off) {
-        if (m.kind == OK_SHARED) { out_off = (ir.shared[m.id].off + m.lo) & 0xFFFFFFu; return 255u; }
+        if (m.kind == OK_SHARED) {
+            uint32_t v = ir.shared[m.id].off + m.lo;
+            if (is_sm90()) { emit_smem_addr(0, v); out_off = 0; return 0u; }
+            out_off = v & 0xFFFFFFu; return 255u;
+        }
         out_off = m.lo & 0xFFFFFFu;
         if (ir.param_cb[m.id]) { s_mov_cb(0, pcb(ir.param_cb[m.id])); return 0u; }
         return ir.preg[m.id];
@@ -529,6 +562,21 @@ struct SassEmitter {
         if (slot < 0) slot = int(vur_rr++ & 7u);
         vur[slot] = {vid, ur, 1u, delta};
     }
+    HD_FAST int find_vadd(uint16_t dst) const {
+        for (int i = 0; i < 16; ++i) if (vadd[i].valid && vadd[i].dst == dst) return i;
+        return -1;
+    }
+    HD_FAST void kill_vadd(uint16_t vid) {
+        for (int i = 0; i < 16; ++i) if (vadd[i].valid && (vadd[i].dst == vid || vadd[i].base == vid)) vadd[i].valid = 0;
+    }
+    HD_FAST void set_vadd(uint16_t dst, uint16_t base, uint32_t del) {
+        if (dst == base) return;
+        int slot = -1;
+        for (int i = 0; i < 16; ++i) if (vadd[i].valid && vadd[i].dst == dst) { slot = i; break; }
+        if (slot < 0) for (int i = 0; i < 16; ++i) if (!vadd[i].valid) { slot = i; break; }
+        if (slot < 0) slot = int(vadd_rr++ & 15u);
+        vadd[slot] = {dst, base, del, 1u};
+    }
 
     HD_STAGE void load_ur_desc(const PtxIr& ir, const Opnd& o, uint32_t ur, uint32_t& last_ur) {
         if (uint32_t cb = cb_off(ir, o))
@@ -583,7 +631,7 @@ struct SassEmitter {
                 if (b64) { s_mov(d, load_op(ir, in.src[0], 0)); s_mov(dh, load_op_hi(ir, in.src[0], 1)); }
                 else if (in.src[0].kind == OK_SREG) emit_sreg(d, in.src[0].id);
                 else if (in.src[0].kind == OK_IMM32 || in.src[0].kind == OK_IMM64) { if (!in.src[0].lo) s_mov(d, 255); else s_mov_imm(d, in.src[0].lo); }
-                else if (in.src[0].kind == OK_SHARED) s_mov_imm(d, ir.shared[in.src[0].id].off + in.src[0].lo);
+                else if (in.src[0].kind == OK_SHARED) emit_smem_addr(d, ir.shared[in.src[0].id].off + in.src[0].lo);
                 else s_mov(d, load_op(ir, in.src[0], 0, in.ty == T_PRED));
                 break;
             }
@@ -982,6 +1030,12 @@ struct SassEmitter {
                 s_shl(2, load_op(ir, in.src[0], 2), 6); s_lop3(d, 7, 2, load_op(ir, in.src[1], 3), 0xCA); break;
             }
             case OP_CVT: {
+                if (in.sub == 1u) {
+                    if (is_sm75()) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
+                    uint32_t a = load_op(ir, in.src[0], 0), b = load_op(ir, in.src[1], 1);
+                    alu(0x723Eull, 0x10FFull, d, a, b);
+                    break;
+                }
                 uint8_t dt = in.ty, st_t = in.src_ty;
                 if (dt == T_F64 || st_t == T_F64) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
                 uint32_t a = load_op(ir, in.src[0], 0);
@@ -1072,10 +1126,7 @@ struct SassEmitter {
                 uint32_t c_imm = in.src[2].lo & 0x1FFFu;
                 if ((c_imm >> 8) != 0) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
                 bool need_p = (in.dst_pred != 0xFFFFu && ir.use_cnt[in.dst_pred] > 0u);
-                if ((ir.nbb > 1u || has_skip_br) && !bb_had_wsync) {
-                    s_mov_imm(0, 0xFFFFFFFFu); s_warpsync(0);
-                    if (j_skip == 0xFFFFFFFFu) bb_had_wsync = true;
-                }
+                ensure_warpsync(ir.nbb > 1u || has_skip_br, j_skip);
                 uint32_t a = load_op(ir, in.src[0], 0);
                 bool b_imm = (in.src[1].kind == OK_IMM32 && !in.src[1].neg && in.src[1].lo < 32u);
                 uint32_t b = b_imm ? in.src[1].lo : load_op(ir, in.src[1], 1);
@@ -1091,17 +1142,31 @@ struct SassEmitter {
                 break;
             }
             case OP_BAR: {
-                if (in.nsrc == 0 || (in.nsrc == 1 && in.src[0].lo == 0u && in.sub == 0u)) {
-                    s_bar(!bar_conv && !bb_had_bar);
-                    bb_had_bar = true; if (j_skip == 0xFFFFFFFFu) bb_had_wsync = true;
+                if (in.sub == 2u) {
+                    if (!is_sm90()) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
+                    ensure_warpsync(!bar_conv, j_skip);
+                    if (in.flags & 1u) s_release_cluster();
+                    ins(0x79C7ull, 0x08000000ull, nullptr, 0, 0, 255, 0, 4, 0, false, false, true, false);
+                    if (j_skip == 0xFFFFFFFFu) bb_had_wsync = true;
+                } else if (in.sub == 3u) {
+                    if (!is_sm90()) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
+                    ensure_warpsync(!bar_conv, j_skip);
+                    ins(0x7DC7ull, 0x08000000ull, nullptr, 0, 0, 255, 0, 4, 0, false, false, true, false);
+                    ins(0x00000000FF00798Full, 0x02000000ull, nullptr, 0, 0, 255, 0, 4, 0, false, false, false, false);
+                    reset_sched();
+                    if (j_skip == 0xFFFFFFFFu) bb_had_wsync = true;
+                } else if (in.nsrc == 0 || (in.nsrc == 1 && in.src[0].lo == 0u && in.sub == 0u)) {
+                    s_bar(!bar_conv && !bb_had_wsync);
+                    if (j_skip == 0xFFFFFFFFu) bb_had_wsync = true;
                 } else {
                     if (!is_sm90()) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
+                    ensure_warpsync(!bar_conv, j_skip);
                     uint64_t bid = in.src[0].lo & 15ull;
                     uint64_t cnt = (in.nsrc >= 2) ? ((uint64_t(in.src[1].lo) >> 5) & 0x7Full) : 0ull;
                     uint64_t lo = 0x7B1Dull | (bid << 54) | (cnt << 47);
                     uint64_t hi = (in.sub == 1u) ? 0x2000ull : 0x10000ull;
                     ins(lo, hi, nullptr, 0, 0, 255, 0, 12, 0, false, false, true, false);
-                    bb_had_bar = true; if (j_skip == 0xFFFFFFFFu) bb_had_wsync = true;
+                    if (j_skip == 0xFFFFFFFFu) bb_had_wsync = true;
                 }
                 break;
             }
@@ -1140,7 +1205,7 @@ struct SassEmitter {
                 if (in.sub == 0u) {
                     // mbarrier.init [addr], count -> R2UR UR50=mbar, UR48:UR49=init_state, SYNCS.EXCH.64 URZ, [UR50], UR48
                     if (moff) { s_iadd3_imm(0, ma, uint32_t(moff)); ma = 0; }
-                    wait_rbar5();
+                    wait_rbar_mask(0x30u);
                     emit_r2ur(50u, ma);
                     uint32_t r_cnt = load_op(ir, in.src[1], 0);
                     s_mov_imm(1, 0x100000u);
@@ -1150,11 +1215,6 @@ struct SassEmitter {
                     emit_r2ur(48u, 0u);
                     uint32_t lu = emit_r2ur(49u, 1u);
                     finish_ur_desc(lu, 14u);
-                    // S2UR UR51, SR_CgaCtaId (wr_b=0) -> wait b0 -> ULEA UR50, UR51, UR50, 0x18
-                    uint32_t c_idx = ins((51ull << 16) | 0x79C3ull, 0x8800ull, nullptr, 0, 0, 255, 0, 2, 0, false, false, false, false);
-                    patch_ctrl(c_idx, 4u, 0u, 7u, 0u, true);
-                    uint32_t u_idx = ins((50ull << 32) | (51ull << 24) | (50ull << 16) | 0x7291ull, 0x0F8EC03Full, nullptr, 0, 0, 255, 0, 4, 0, false, false, false, false);
-                    patch_ctrl(u_idx, 8u, 7u, 7u, 1u, false);
                     // FENCE.VIEW.ASYNC.S (wr_b=0, st=4) -> SYNCS.EXCH.64 (wait b0, wr_b=0, rd_b=5, st=4) -> NOP wait b0
                     uint32_t fi = ins(0x73C6ull, 0ull, nullptr, 0, 0, 255, 0, 4, 0, false, false, false, false);
                     patch_ctrl(fi, 4u, 0u, 7u, 0u, true);
@@ -1166,16 +1226,17 @@ struct SassEmitter {
                 } else {
                     if (moff < -0x800000 || moff > 0x7FFFFF) { s_iadd3_imm(0, ma, uint32_t(moff)); ma = 0; moff = 0; }
                     uint64_t off24 = uint64_t(uint32_t(moff) & 0xFFFFFFu) << 40;
+                    if ((in.sub == 1u || in.sub == 2u || in.sub == 4u) && (in.flags & 1u)) s_release_cluster();
                     if (in.sub == 1u) {
                         uint32_t r_tx = load_op(ir, in.src[1], 1);
                         uint32_t ss[2] = {ma, r_tx};
                         uint32_t idx = ins(off24 | (uint64_t(r_tx) << 32) | (uint64_t(ma) << 24) | (0xFFull << 16) | 0x79A7ull,
                             0x0800003Full, ss, 2, 0, 255, 0, 8, 0, false, 1, false, false, cur_guard);
                         finish_ur_desc(idx, 8u);
-                    } else if (in.sub == 2u) {
+                    } else if (in.sub == 2u || in.sub == 4u) {
                         uint32_t ss[1] = {ma};
                         ins(off24 | (0xFFull << 32) | (uint64_t(ma) << 24) | (0xFFull << 16) | 0x79A7ull,
-                            0x0810003Full, ss, 1, 0, 255, 0, 2, 0, false, 1, false, false, cur_guard);
+                            (in.sub == 4u ? 0x0810043Full : 0x0810003Full), ss, 1, 0, 255, 0, 2, 0, false, 1, false, false, cur_guard);
                     } else {
                         uint32_t r_par = load_op(ir, in.src[1], 1);
                         if (ma == 0u) { s_mov(1, r_par); s_shl_imm(1, 1, 31u); r_par = 1; }
@@ -1183,50 +1244,112 @@ struct SassEmitter {
                         uint32_t ss[2] = {ma, r_par};
                         uint32_t idx = ins(off24 | (uint64_t(r_par) << 32) | (uint64_t(ma) << 24) | 0x75A7ull,
                                            0x0800017Full, ss, 2, 0, 255, 0, 4, 1, false, 1, false, false);
-                        patch_ctrl(idx, 4u, 0u, 5u, 0u, false);
+                        patch_ctrl(idx, 4u, 2u, 5u, 0u, false);
                         uint32_t wn = ins(0x7918ull, 0ull, nullptr, 0, 0, 255, 0, 2, 0, false, false, false, false);
-                        patch_ctrl(wn, 1u, 7u, 7u, 1u, true);
+                        patch_ctrl(wn, 1u, 7u, 7u, 4u, true);
                         if (j_skip == 0xFFFFFFFFu && ir.can_fuse_setp(ii, bb_end, true)) pred_vid = in.dst.id;
                         else if (d < 255u) s_sel_imm(d, 255, 1u, 0, true);
                     }
                 }
                 break;
             }
+            case OP_MAPA: {
+                if (!is_sm90()) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
+                uint32_t a = load_op(ir, in.src[0], 0), rk = load_op(ir, in.src[1], 1);
+                s_lop3_imm(0, a, 0x00FFFFFFu, 0xC0u);
+                s_shl_imm(1, rk, 24u);
+                s_lop3(d, 0, 1, 255, 0xFCu);
+                break;
+            }
+            case OP_STSM: {
+                if (!is_sm90()) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
+                ensure_warpsync(ir.nbb > 1u || has_skip_br, j_skip);
+                uint32_t off = 0, sa = prep_saddr(ir, in.src[0], off);
+                uint32_t rb = ir.preg[in.vec[0]];
+                if (!is_aligned_vec(ir, in, 4u)) {
+                    if (sa >= 4u && sa <= 7u) { s_mov(0, sa); sa = 0; }
+                    for (uint32_t k = 0; k < 4u; ++k) {
+                        uint16_t vk = in.vec[k];
+                        if (ir.param_cb[vk]) s_mov_cb(4u + k, pcb(ir.param_cb[vk]));
+                        else s_mov(4u + k, ir.preg[vk]);
+                    }
+                    rb = 4u;
+                }
+                uint32_t ss[5] = {sa, rb, rb + 1u, rb + 2u, rb + 3u};
+                ins((uint64_t(off & 0xFFFFFFu) << 40) | (uint64_t(rb) << 32) | (uint64_t(sa) << 24) | 0x7844ull,
+                    0x0200ull, ss, 5, 0, 255, 0, 2, 0, false, 1, false, false);
+                break;
+            }
+            case OP_TMA_STG: {
+                if (!is_sm90()) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
+                if (in.sub == 1u) {
+                    wait_rbar_mask(0x30u);
+                    uint32_t fi = ins(0x79B7ull, 0ull, nullptr, 0, 0, 255, 0, 2, 0, false, false, false, false);
+                    patch_ctrl(fi, 2u, 7u, 0u, 0u, true);
+                } else if (in.sub == 2u) {
+                    uint64_t n = in.src[0].lo & 0x3Full;
+                    uint32_t di = ins(0x000080000000791Aull | (n << 38), 0ull, nullptr, 0, 0, 255, 0, 4, 0, false, false, false, false);
+                    patch_ctrl(di, 4u, 7u, 7u, 0u, false);
+                } else {
+                    uint32_t sl = (n_pbase <= 2u) ? tma_slot : 0u; if (n_pbase <= 2u) tma_slot ^= 1u;
+                    uint32_t u_arg = sl ? 52u : 44u, u_tm = sl ? 56u : 48u;
+                    uint32_t rb = sl ? 4u : 5u; uint8_t rbm = uint8_t(1u << rb);
+                    wait_rbar_mask(rbm);
+                    bool is_cb_tm = (cb_off(ir, in.src[1]) != 0u);
+                    uint32_t lu = 0xFFFFFFFFu;
+                    load_ur_desc(ir, in.src[1], u_tm, lu);
+                    if (is_cb_tm && lu != 0xFFFFFFFFu) patch_ctrl(lu, 2u, 2u, 7u, 0u, true);
+                    uint32_t r_smem = load_op(ir, in.src[0], 0);
+                    if (in.src[0].kind == OK_REG && in.src[0].lo) { s_iadd3_imm(0, r_smem, in.src[0].lo); r_smem = 0; }
+                    emit_r2ur(u_arg, r_smem);
+                    emit_r2ur(u_arg + 1u, load_op(ir, in.src[2], 0));
+                    uint32_t lr2 = emit_r2ur(u_arg + 2u, load_op(ir, in.src[3], 0));
+                    finish_ur_desc(lr2, 14u);
+                    uint32_t ti = ins((uint64_t(u_arg) << 32) | (uint64_t(u_tm) << 24) | 0x73B5ull, 0x08008000ull, nullptr, 0, 0, 255, 0, 2, 0, false, false, false, false);
+                    patch_ctrl(ti, 4u, 7u, rb, is_cb_tm ? 4u : 0u, false);
+                    rbar_live |= rbm;
+                }
+                break;
+            }
             case OP_TMA_LDG: {
                 if (!is_sm90()) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
-                // cp.async.bulk.tensor.2d [smem], [tmap, {c0, c1}], [mbar]
-                // Uniform warp-level issue: caller elects a single lane (e.g. elect.sync or tid==0).
-                wait_rbar5();
+                // cp.async.bulk.tensor.2d [smem], [tmap, {c0, c1}], [mbar] [, cta_mask]
+                // Ping-pong across two UR banks: slot 0 = UR44..49 (rd_b=5), slot 1 = UR52..57 (rd_b=4)
+                uint32_t sl = (n_pbase <= 2u) ? tma_slot : 0u; if (n_pbase <= 2u) tma_slot ^= 1u;
+                uint32_t u_arg = sl ? 52u : 44u, u_tm = sl ? 56u : 48u;
+                uint32_t rb = sl ? 4u : 5u;
+                uint8_t rbm = uint8_t(1u << rb);
+                bool is_mc = (in.sub == 1u);
+                wait_rbar_mask(is_mc ? 0x30u : rbm);
+                bool is_cb_tm = (cb_off(ir, in.src[1]) != 0u);
+                uint32_t lu = 0xFFFFFFFFu;
+                load_ur_desc(ir, in.src[1], u_tm, lu);
+                if (is_cb_tm && lu != 0xFFFFFFFFu) patch_ctrl(lu, 2u, 0u, 7u, 0u, true);
                 uint32_t r_smem = load_op(ir, in.src[0], 0);
                 if (in.src[0].kind == OK_REG && in.src[0].lo) { s_iadd3_imm(0, r_smem, in.src[0].lo); r_smem = 0; }
-                emit_r2ur(44u, r_smem);
+                emit_r2ur(u_arg, r_smem);
                 uint32_t r_mbar = load_op(ir, in.src[4], 0);
                 if (in.src[4].kind == OK_REG && in.src[4].lo) { s_iadd3_imm(0, r_mbar, in.src[4].lo); r_mbar = 0; }
-                emit_r2ur(45u, r_mbar);
-                emit_r2ur(46u, load_op(ir, in.src[2], 0));
-                uint32_t lr2 = emit_r2ur(47u, load_op(ir, in.src[3], 0));
+                emit_r2ur(u_arg + 1u, r_mbar);
+                emit_r2ur(u_arg + 2u, load_op(ir, in.src[2], 0));
+                uint32_t lr2 = emit_r2ur(u_arg + 3u, load_op(ir, in.src[3], 0));
+                if (is_mc) {
+                    uint32_t r_mk = load_op(ir, in.src[5], 0);
+                    s_shl_imm(0, r_mk, 16u);
+                    lr2 = emit_r2ur(50u, 0u);
+                }
                 finish_ur_desc(lr2, 14u);
-                uint32_t lu = 0xFFFFFFFFu;
-                load_ur_desc(ir, in.src[1], 48u, lu);
-                if (lu != 0xFFFFFFFFu && !ov && lu * 2u + 1u < cap)
-                    buf[lu * 2u + 1u] = (buf[lu * 2u + 1u] & ~(7ull << 46)) | (0ull << 46); // wr_b=0 on ULDC/R2UR
-                finish_ur_desc(lu, 14u);
-                // Convert UR44/UR45 to cluster-CTA addresses via SR_CgaCtaId (wr_b=1 -> wait b0|b1)
-                uint32_t c_idx = ins((51ull << 16) | 0x79C3ull, 0x8800ull, nullptr, 0, 0, 255, 0, 2, 0, false, false, false, false);
-                patch_ctrl(c_idx, 4u, 1u, 7u, 0u, true);
-                uint32_t u1 = ins((44ull << 32) | (51ull << 24) | (44ull << 16) | 0x7291ull, 0x0F8EC03Full, nullptr, 0, 0, 255, 0, 2, 0, false, false, false, false);
-                patch_ctrl(u1, 1u, 7u, 7u, 3u, true);
-                uint32_t u2 = ins((45ull << 32) | (51ull << 24) | (45ull << 16) | 0x7291ull, 0x0F8EC03Full, nullptr, 0, 0, 255, 0, 4, 0, false, false, false, false);
-                finish_ur_desc(u2, 8u);
-                // UTMALDG.2D [UR44], [UR48] (rd_b=5, wr_b=7, st=6)
-                uint32_t ti = ins((44ull << 32) | (48ull << 24) | 0x75B4ull, 0x08008000ull, nullptr, 0, 0, 255, 0, 2, 0, false, false, false, false);
-                patch_ctrl(ti, 6u, 7u, 5u, 0u, false);
-                rbar_live |= 0x20u;
+                uint64_t t_lo = (uint64_t(u_arg) << 32) | (uint64_t(u_tm) << 24) | (is_mc ? 0x73B4ull : 0x75B4ull);
+                uint64_t t_hi = is_mc ? (0x08008800ull | 50ull) : 0x08008000ull;
+                uint32_t ti = ins(t_lo, t_hi, nullptr, 0, 0, 255, 0, 2, 0, false, false, false, false);
+                patch_ctrl(ti, 4u, 7u, rb, is_cb_tm ? 1u : 0u, false);
+                rbar_live |= rbm;
                 break;
             }
             case OP_WGMMA: {
                 if (!is_sm90()) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
                 if (in.sub == 0u) {
+                    ensure_warpsync(ir.nbb > 1u || has_skip_br, j_skip);
                     uint32_t accs[256], na = 0;
                     for (uint32_t g = 0; g < ir.nwg_grp; ++g) {
                         uint32_t r0 = ir.preg[ir.wg_grp[g][0]];
@@ -1257,7 +1380,7 @@ struct SassEmitter {
                             kill_vur_ur(uint8_t(ur)); kill_vur_ur(uint8_t(ur + 2u));
                             lu = s_uiadd3_64(ur,      pbase_ur[pin_ai[p]], pin_ad[p]);
                             lu = s_uiadd3_64(ur + 2u, pbase_ur[pin_bi[p]], pin_bd[p]);
-                            finish_ur_desc(lu, 8u);
+                            finish_ur_desc(lu, 9u);
                         }
                     } else {
                         uint16_t va = (in.src[0].kind == OK_REG) ? in.src[0].id : 0xFFFFu;
@@ -1273,8 +1396,20 @@ struct SassEmitter {
                             auto fill_half = [&](uint16_t v, const Opnd& op, uint32_t dst_ur, uint16_t& cur_v) {
                                 if (v != 0xFFFFu && cur_v == v) return;
                                 int vi = (v != 0xFFFFu) ? find_vur(v) : -1;
+                                uint8_t src_ur = 0; uint32_t del = 0; bool have_ur = false;
                                 if (vi >= 0 && vur[vi].ur != dst_ur) {
-                                    uint8_t src_ur = vur[vi].ur; uint32_t del = vur[vi].delta;
+                                    src_ur = vur[vi].ur; del = vur[vi].delta; have_ur = true;
+                                } else if (v != 0xFFFFu) {
+                                    int ai = find_vadd(v);
+                                    if (ai >= 0) {
+                                        int bi = find_vur(vadd[ai].base);
+                                        if (bi >= 0 && vur[bi].ur != dst_ur && uint64_t(vur[bi].delta) + vadd[ai].del <= 0x7FFFFFFFull) {
+                                            src_ur = vur[bi].ur; del = vur[bi].delta + vadd[ai].del; have_ur = true;
+                                        }
+                                    }
+                                }
+                                if (have_ur) {
+                                    if (used_r2ur && src_ur == ur) { finish_ur_desc(last_ur, 14u); used_r2ur = false; }
                                     kill_vur_ur(uint8_t(dst_ur));
                                     last_ur = s_uiadd3_64(dst_ur, src_ur, del);
                                     set_vur(v, uint8_t(dst_ur), 0u);
@@ -1288,13 +1423,13 @@ struct SassEmitter {
                             };
                             fill_half(va, in.src[0], ur, ur_a[slot]);
                             fill_half(vb, in.src[1], ur + 2u, ur_b[slot]);
-                            finish_ur_desc(last_ur, used_r2ur ? 14u : 8u);
+                            finish_ur_desc(last_ur, used_r2ur ? 14u : 9u);
                         }
                     }
                     uint32_t ur_base = 4u + slot * 4u;
                     uint32_t rd = ir.preg[ir.wg_grp[in.flags][0]];
                     bool acc = !(in.src[2].kind == OK_IMM32 && in.src[2].lo == 0);
-                    uint64_t n_enc = (in.sub == 6u) ? 31ull : ((in.sub == 5u) ? 15ull : 7ull);
+                    uint64_t n_enc = (uint64_t(ir.wg_grp_cnt[in.flags]) >> 2) - 1ull;
                     uint64_t lo = (n_enc << 53) | (uint64_t(ur_base) << 24) | (uint64_t(rd) << 16) | (in.sub == 4u ? 0x79F3ull : 0x79F0ull);
                     uint64_t hi = (in.sub == 4u ? 0x08700800ull : 0x08701800ull) | (acc ? uint64_t(rd) : (0x04000000ull | 0xFFull));
                     last_wgmma = ins(lo, hi, nullptr, 0, 0, 255, 0, 2, 0, false, false, false, false);
@@ -1352,11 +1487,13 @@ struct SassEmitter {
                         if (wr[k] == ur_b[s]) ur_b[s] = 0xFFFFu;
                     }
                     kill_vur_vid(wr[k]);
+                    kill_vadd(wr[k]);
                 }
             }
             if (has_s) set_vur(in.dst.id, s_ur, s_del);
+            else if (is_uadd64) set_vadd(in.dst.id, in.src[0].id, in.src[1].lo);
         }
-        if (j_skip != 0xFFFFFFFFu) { reset_sched(); p1_vid = p2_vid = 0xFFFFu; patch_bra(j_skip, len); }
+        if (j_skip != 0xFFFFFFFFu) { reset_sched(); p1_vid = p2_vid = 0xFFFFu; bb_had_wsync = false; patch_bra(j_skip, len); }
     }
 
     HD_STAGE GpukcStatus emit(PtxIr& ir, uint32_t target_arch, uint8_t* out_bytes, uint32_t out_cap_bytes, uint32_t& out_len_bytes) {
@@ -1366,27 +1503,97 @@ struct SassEmitter {
         pred_vid = 0xFFFFu; p1_vid = p2_vid = 0xFFFFu; p_lru = 0; cur_guard = 7u; n_patch = 0; last_ffma = 0xFFFFFFFFu; last_wgmma = 0xFFFFFFFFu; n_ur_pin = 0; n_pin_desc = 0; ur_rr = 0; vur_rr = 0; n_pbase = 0;
         for (uint32_t s = 0; s < UR_SLOTS; ++s) ur_a[s] = ur_b[s] = 0xFFFFu;
         for (uint32_t i = 0; i < 8u; ++i) vur[i].valid = 0;
-        r0_imm_ok = false; bb_had_bar = false; bb_had_wsync = false; has_skip_br = false;
+        for (uint32_t i = 0; i < 16u; ++i) vadd[i].valid = 0;
+        vadd_rr = 0; tma_slot = 0;
+        r0_imm_ok = false; bb_had_wsync = false; has_skip_br = false;
         bar_vscnt = ir.bar_needs_vscnt();
-        // Pre-plan BB0 UR pinning for loop-invariant WGMMA (base + imm32) descriptor pairs & drop dead GPR adds
-        if (ir.has_wgmma && is_sm90() && ir.nbb > 1u) {
-            bool bb0_pred = false;
-            for (uint32_t r2 = 0; r2 < ir.rpo_n; ++r2) if (PtxIr::bs_get(ir.succ[ir.rpo[r2]], 0)) { bb0_pred = true; break; }
-            if (!bb0_pred) {
+        // Pre-plan UR pinning in deepest non-loop strict dominator of all WGMMA blocks (BB0 or consumer prologue)
+        pin_bb = 0xFFFFu;
+        for (uint32_t w = 0; w < 4u; ++w) pin_dom[w] = 0;
+        if (ir.has_wgmma && is_sm90() && ir.nbb > 1u && ir.nbb <= MAX_BBS) {
+            auto& dom = ir.live_in;
+            uint32_t nw = (ir.nbb + 63u) >> 6;
+            uint64_t all_b[4] = {};
+            for (uint32_t r2 = 0; r2 < ir.rpo_n; ++r2) PtxIr::bs_set(all_b, ir.rpo[r2]);
+            for (uint32_t r2 = 0; r2 < ir.rpo_n; ++r2) {
+                uint32_t b2 = ir.rpo[r2];
+                for (uint32_t w = 0; w < nw; ++w) dom[b2][w] = (b2 == 0u) ? 0ull : all_b[w];
+            }
+            PtxIr::bs_set(dom[0], 0u);
+            bool dchg = true;
+            for (uint32_t it = 0; dchg && it < 64u; ++it) {
+                dchg = false;
+                for (uint32_t r2 = 1; r2 < ir.rpo_n; ++r2) {
+                    uint32_t b2 = ir.rpo[r2];
+                    uint64_t nd[4] = {all_b[0], all_b[1], all_b[2], all_b[3]};
+                    for (uint32_t rp = 0; rp < ir.rpo_n; ++rp) {
+                        uint32_t bp = ir.rpo[rp];
+                        if (PtxIr::bs_get(ir.succ[bp], b2))
+                            for (uint32_t w = 0; w < nw; ++w) nd[w] &= dom[bp][w];
+                    }
+                    PtxIr::bs_set(nd, b2);
+                    for (uint32_t w = 0; w < nw; ++w) if (nd[w] != dom[b2][w]) { dom[b2][w] = nd[w]; dchg = true; }
+                }
+            }
+            uint64_t wg_dom[4] = {all_b[0], all_b[1], all_b[2], all_b[3]};
+            uint64_t wg_bbs[4] = {};
+            bool any_wg = false;
+            for (uint32_t r2 = 0; r2 < ir.rpo_n; ++r2) {
+                uint32_t b2 = ir.rpo[r2];
+                for (uint32_t j = ir.bb_start[b2]; j < ir.bb_end[b2]; ++j)
+                    if (ir.inst[j].op == OP_WGMMA && ir.inst[j].sub >= 3u) {
+                        PtxIr::bs_set(wg_bbs, b2); any_wg = true;
+                        for (uint32_t w = 0; w < nw; ++w) wg_dom[w] &= dom[b2][w];
+                        break;
+                    }
+            }
+            // Pick deepest strict dominator of all WGMMA blocks that cannot reach itself (not in a loop)
+            auto in_loop = [&](uint32_t cand) -> bool {
+                uint64_t vis[4] = {}; uint32_t q[MAX_BBS], qh = 0, qt = 0;
+                uint64_t sm[4] = {ir.succ[cand][0], ir.succ[cand][1], ir.succ[cand][2], ir.succ[cand][3]};
+                for (uint32_t s = PtxIr::bs_pop_first(sm); s != 0xFFFFFFFFu; s = PtxIr::bs_pop_first(sm)) {
+                    if (s == cand) return true;
+                    if (!PtxIr::bs_get(vis, s)) { PtxIr::bs_set(vis, s); q[qt++] = s; }
+                }
+                while (qh < qt) {
+                    uint32_t u = q[qh++];
+                    uint64_t s2[4] = {ir.succ[u][0], ir.succ[u][1], ir.succ[u][2], ir.succ[u][3]};
+                    for (uint32_t s = PtxIr::bs_pop_first(s2); s != 0xFFFFFFFFu; s = PtxIr::bs_pop_first(s2)) {
+                        if (s == cand) return true;
+                        if (!PtxIr::bs_get(vis, s)) { PtxIr::bs_set(vis, s); q[qt++] = s; }
+                    }
+                }
+                return false;
+            };
+            if (!dchg && any_wg) {
+                for (int32_t r2 = int32_t(ir.rpo_n) - 1; r2 >= 0; --r2) {
+                    uint32_t b2 = ir.rpo[r2];
+                    if (PtxIr::bs_get(wg_dom, b2) && !PtxIr::bs_get(wg_bbs, b2) && !in_loop(b2)) {
+                        pin_bb = uint16_t(b2);
+                        for (uint32_t w = 0; w < 4u; ++w) pin_dom[w] = dom[b2][w];
+                        break;
+                    }
+                }
+            }
+            if (pin_bb != 0xFFFFu) {
                 ir.count_use_def();
-                uint32_t bs0 = ir.bb_start[0], be0 = ir.bb_end[0];
-                uint32_t last0 = (be0 > bs0 && (ir.inst[be0 - 1u].op == OP_BRA || ir.inst[be0 - 1u].op == OP_RET)) ? be0 - 1u : be0;
-                auto def_bb0 = [&](uint16_t v) -> bool {
+                auto def_pdom = [&](uint16_t v) -> bool {
                     if (v >= ir.nvreg || ir.def_cnt[v] != 1u) return false;
-                    for (uint32_t j = bs0; j < last0; ++j) {
-                        const Inst& ij = ir.inst[j];
-                        bool is_vld = (ij.op == OP_LD_GLOBAL || ij.op == OP_LD_SHARED) && ij.sub > 1u;
-                        if (ij.pred_vid == 0xFFFFu && ij.dst.kind == OK_REG && ij.dst.id == v && !is_vld) return true;
+                    for (uint32_t r2 = 0; r2 < ir.rpo_n; ++r2) {
+                        uint32_t b2 = ir.rpo[r2];
+                        if (!PtxIr::bs_get(pin_dom, b2) || in_loop(b2)) continue;
+                        uint32_t bs2 = ir.bb_start[b2], be2 = ir.bb_end[b2];
+                        uint32_t last2 = (be2 > bs2 && (ir.inst[be2 - 1u].op == OP_BRA || ir.inst[be2 - 1u].op == OP_RET)) ? be2 - 1u : be2;
+                        for (uint32_t j = bs2; j < last2; ++j) {
+                            const Inst& ij = ir.inst[j];
+                            bool is_vld = (ij.op == OP_LD_GLOBAL || ij.op == OP_LD_SHARED) && ij.sub > 1u;
+                            if (ij.pred_vid == 0xFFFFu && ij.dst.kind == OK_REG && ij.dst.id == v && !is_vld) return true;
+                        }
                     }
                     return false;
                 };
-                auto resolve_bb0 = [&](uint16_t v, uint16_t& base, uint32_t& del) -> bool {
-                    if (def_bb0(v)) { base = v; del = 0; return true; }
+                auto resolve_pdom = [&](uint16_t v, uint16_t& base, uint32_t& del) -> bool {
+                    if (def_pdom(v)) { base = v; del = 0; return true; }
                     if (v >= ir.nvreg || ir.def_cnt[v] != 1u) return false;
                     for (uint32_t r2 = 0; r2 < ir.rpo_n; ++r2) {
                         uint32_t b2 = ir.rpo[r2];
@@ -1394,7 +1601,7 @@ struct SassEmitter {
                             const Inst& ij = ir.inst[j];
                             if (ij.pred_vid == 0xFFFFu && ij.op == OP_ADD && PtxIr::is_64(ij.ty) && !PtxIr::is_f(ij.ty) &&
                                 ij.dst.kind == OK_REG && ij.dst.id == v &&
-                                ij.src[0].kind == OK_REG && !ij.src[0].neg && def_bb0(ij.src[0].id) &&
+                                ij.src[0].kind == OK_REG && !ij.src[0].neg && def_pdom(ij.src[0].id) &&
                                 ij.src[1].kind == OK_IMM32 && !ij.src[1].neg && ij.src[1].lo <= 0x7FFFFFFFu) {
                                 base = ij.src[0].id; del = ij.src[1].lo; return true;
                             }
@@ -1405,7 +1612,7 @@ struct SassEmitter {
                 auto get_pb = [&](uint16_t bv) -> int {
                     for (uint8_t k = 0; k < n_pbase; ++k) if (pbase_v[k] == bv) return k;
                     if (n_pbase >= 5u) return -1;
-                    pbase_v[n_pbase] = bv; pbase_ur[n_pbase] = uint8_t(52u + n_pbase * 2u);
+                    pbase_v[n_pbase] = bv; pbase_ur[n_pbase] = uint8_t(60u - n_pbase * 2u);
                     return n_pbase++;
                 };
                 bool has_unpinned_wg = false;
@@ -1415,7 +1622,7 @@ struct SassEmitter {
                         Inst& wg = ir.inst[j];
                         if (wg.op != OP_WGMMA || wg.sub < 3u || wg.src[0].kind != OK_REG || wg.src[1].kind != OK_REG) continue;
                         uint16_t va = wg.src[0].id, vb = wg.src[1].id, ba = 0, bb_v = 0; uint32_t da = 0, db = 0;
-                        if (!resolve_bb0(va, ba, da) || !resolve_bb0(vb, bb_v, db)) { has_unpinned_wg = true; continue; }
+                        if (!resolve_pdom(va, ba, da) || !resolve_pdom(vb, bb_v, db)) { has_unpinned_wg = true; continue; }
                         int ia = get_pb(ba), ib = get_pb(bb_v);
                         if (ia < 0 || ib < 0) { has_unpinned_wg = true; continue; }
                         uint32_t slot = MAX_PIN_DESC;
@@ -1479,7 +1686,7 @@ struct SassEmitter {
                 bool b64 = PtxIr::is_64(in.ty), flt = PtxIr::is_f(in.ty), sgn = PtxIr::is_sgn(in.ty);
                 if (in.op == OP_DIV || in.op == OP_REM || in.op == OP_BFE || in.op == OP_BFI ||
                     in.op == OP_ATOM_GLOBAL || in.op == OP_ATOM_SHARED) bump(8u);
-                else if (in.op == OP_SHFL || in.op == OP_MBAR || in.op == OP_TMA_LDG) bump(2u);
+                else if (in.op == OP_SHFL || in.op == OP_MBAR || in.op == OP_TMA_LDG || in.op == OP_TMA_STG || in.op == OP_MAPA) bump(2u);
                 else if (in.op == OP_LD_GLOBAL || in.op == OP_ST_GLOBAL) {
                     bool st64_tmp = (in.op == OP_ST_GLOBAL && b64 && (in.src[1].kind != OK_REG || in.src[1].neg || ir.param_cb[in.src[1].id]));
                     bool st_vec_cb = false;
@@ -1515,7 +1722,9 @@ struct SassEmitter {
                         if (in.nsrc > 2 && need_tmp(in.src[2])) bump(3u);
                         else if (in.nsrc > 1 && need_tmp(in.src[1]) && !cb_off(ir, in.src[1])) bump(2u);
                     }
-                } else if (in.op == OP_SETP && b64) bump(8u);
+                } else if (in.op == OP_STSM) bump(8u);
+                else if (in.op == OP_CVT && in.sub == 1u) bump(2u);
+                else if (in.op == OP_SETP && b64) bump(8u);
                 else if (in.op == OP_OR && in.nsrc == 3u) { if (need_tmp(in.src[2])) bump(2u); }
                 else if ((in.op == OP_AND || in.op == OP_OR || in.op == OP_XOR) && b64) bump(2u);
                 else if (in.op == OP_SIN || in.op == OP_COS || in.op == OP_CLZ || (in.op == OP_ABS && !flt) || (in.op == OP_SETP && in.src_ty)) bump(2u);
@@ -1555,20 +1764,52 @@ struct SassEmitter {
                 if (PtxIr::is_64(ir.vty[vid]) && uint32_t(ir.preg_hi[vid]) >= lim) return false;
                 return true;
             };
+            uint32_t nw_v = (ir.nvreg + 63u) >> 6;
             for (uint32_t ri = 0; ri < ir.rpo_n; ++ri) {
                 uint32_t b = ir.rpo[ri], lim = bb_in[b];
-                for (uint32_t ii = ir.bb_start[b]; ii < ir.bb_end[b]; ++ii) {
+                uint32_t bs_b = ir.bb_start[b], be_b = ir.bb_end[b];
+                for (uint32_t ii = bs_b; ii < be_b; ++ii) {
                     const Inst& in = ir.inst[ii];
                     if (in.op == OP_SETMAXNREG) { lim = in.src[0].lo; continue; }
                     if (in.pred_vid != 0xFFFFu && !chk_vid(in.pred_vid, lim)) return GPUKC_ERR_OUT_OF_SCRATCH;
                     if (in.dst_pred != 0xFFFFu && !chk_vid(in.dst_pred, lim)) return GPUKC_ERR_OUT_OF_SCRATCH;
                     if (in.dst.kind == OK_REG && !chk_vid(in.dst.id, lim)) return GPUKC_ERR_OUT_OF_SCRATCH;
                     for (uint32_t k = 0; k < in.nsrc; ++k) if (in.src[k].kind == OK_REG && !chk_vid(in.src[k].id, lim)) return GPUKC_ERR_OUT_OF_SCRATCH;
-                    if ((in.op == OP_LD_GLOBAL || in.op == OP_LD_SHARED || in.op == OP_ST_GLOBAL || in.op == OP_ST_SHARED) && in.sub > 1u)
+                    if ((in.op == OP_LD_GLOBAL || in.op == OP_LD_SHARED || in.op == OP_ST_GLOBAL || in.op == OP_ST_SHARED || in.op == OP_STSM) && in.sub > 1u)
                         for (uint32_t k = 0; k < in.sub; ++k) if (!chk_vid(in.vec[k], lim)) return GPUKC_ERR_OUT_OF_SCRATCH;
-                    if (in.op == OP_WGMMA && in.sub == 3u) {
-                        uint32_t g = in.src[2].id;
+                    if (in.op == OP_WGMMA && in.sub >= 3u) {
+                        uint32_t g = in.flags;
                         if (g < ir.nwg_grp && uint32_t(ir.preg[ir.wg_grp[g][0]]) + ir.wg_grp_cnt[g] > lim) return GPUKC_ERR_OUT_OF_SCRATCH;
+                    }
+                }
+                // Check values live across any setmaxnreg.dec in this block
+                uint64_t live[VREG_WORDS] = {};
+                for (uint32_t w = 0; w < nw_v; ++w) live[w] = ir.live_out[b][w];
+                uint16_t rd[8], wr[8]; uint8_t nrd, nwr;
+                for (uint32_t ii = be_b; ii-- > bs_b; ) {
+                    const Inst& in = ir.inst[ii];
+                    if (in.op == OP_SETMAXNREG && in.sub == 0u) {
+                        uint32_t dlim = in.src[0].lo;
+                        for (uint32_t w = 0; w < nw_v; ++w) {
+                            uint64_t m = live[w];
+                            while (m) {
+                                uint32_t bit = ctz64(m); m &= m - 1ull;
+                                uint16_t v = uint16_t((w << 6) | bit);
+                                if (!chk_vid(v, dlim)) return GPUKC_ERR_OUT_OF_SCRATCH;
+                            }
+                        }
+                    }
+                    PtxIr::inst_rw(in, rd, wr, nrd, nwr);
+                    if (in.pred_vid == 0xFFFFu)
+                        for (uint8_t k = 0; k < nwr; ++k) if (wr[k] < ir.nvreg) live[wr[k] >> 6] &= ~(1ull << (wr[k] & 63u));
+                    for (uint8_t k = 0; k < nrd; ++k) if (rd[k] < ir.nvreg) PtxIr::bs_set(live, rd[k]);
+                    if (in.op == OP_WGMMA && in.sub >= 3u) {
+                        uint32_t g = in.flags;
+                        bool acc_in = !(in.src[2].kind == OK_IMM32 && in.src[2].lo == 0);
+                        for (uint32_t k = 0; k < ir.wg_grp_cnt[g]; ++k) {
+                            uint16_t v = ir.wg_grp[g][k];
+                            if (v < ir.nvreg) { if (!acc_in) live[v >> 6] &= ~(1ull << (v & 63u)); else PtxIr::bs_set(live, v); }
+                        }
                     }
                 }
             }
@@ -1647,7 +1888,9 @@ struct SassEmitter {
                         if (dv == ur_b[s]) ur_b[s] = 0xFFFFu;
                     }
                     kill_vur_vid(dv);
+                    kill_vadd(dv);
                     if (has_s) set_vur(dv, s_ur, s_del);
+                    else if (is_ua) set_vadd(dv, in.src[0].id, in.src[1].lo);
                 }
             }
             return k;
@@ -1657,8 +1900,8 @@ struct SassEmitter {
         for (uint32_t i = 0; i < ir.nbb; ++i) bb_pos[i] = 0;
         for (uint32_t ri = 0; ri < ir.rpo_n && st == GPUKC_OK; ++ri) {
             uint32_t b = ir.rpo[ri], nb = (ri + 1u < ir.rpo_n) ? ir.rpo[ri + 1u] : 0xFFFFFFFFu;
-            if (ri > 0u) wait_rbar5();
-            reset_sched(); pred_vid = 0xFFFFu; p1_vid = p2_vid = 0xFFFFu; bb_had_bar = false; bb_pos[b] = len;
+            if (ri > 0u && ir.has_tma) wait_rbar_mask(0x30u);
+            reset_sched(); pred_vid = 0xFFFFu; p1_vid = p2_vid = 0xFFFFu; bb_had_wsync = false; bb_pos[b] = len;
 
             // Reconverge divergent multi-BB simple loops via BSSY/BSYNC (coalesces post-loop memory ops)
             uint32_t bs = ir.bb_start[b], be = ir.bb_end[b], sl_l = 0, sl_m = 0;
@@ -1703,12 +1946,13 @@ struct SassEmitter {
             }
 
             uint32_t last_non_term = (be > bs && (ir.inst[be - 1u].op == OP_BRA || ir.inst[be - 1u].op == OP_RET)) ? be - 1u : be;
+            bool in_pdom = (pin_bb != 0xFFFFu && n_pin_desc > 0u && PtxIr::bs_get(pin_dom, b));
             for (uint32_t i = bs; i < last_non_term && st == GPUKC_OK; ) {
-                if (!(b == 0u && n_ur_pin > 0u)) {
+                if (!in_pdom) {
                     if (uint32_t bk = try_add64_batch(i, last_non_term)) { i += bk; continue; }
                 }
                 emit_inst(ir, i, nb, be);
-                if (b == 0u && n_ur_pin > 0u && st == GPUKC_OK) {
+                if (in_pdom && st == GPUKC_OK) {
                     const Inst& di = ir.inst[i];
                     bool is_vld = (di.op == OP_LD_GLOBAL || di.op == OP_LD_SHARED) && di.sub > 1u;
                     if (di.pred_vid == 0xFFFFu && di.dst.kind == OK_REG && !is_vld && !ir.param_cb[di.dst.id]) {
@@ -1721,8 +1965,8 @@ struct SassEmitter {
                 }
                 ++i;
             }
-            // Populate pinned BB0 WGMMA (descA, descB) UR4..UR51 slots once via UIADD3.64 before leaving BB0
-            if (b == 0u && n_ur_pin > 0u && st == GPUKC_OK) {
+            // Populate pinned WGMMA (descA, descB) UR4..UR43 slots once via UIADD3.64 before leaving pin_bb
+            if (b == pin_bb && n_pin_desc > 0u && st == GPUKC_OK) {
                 for (uint8_t k = 0; k < n_pbase; ++k) if (ir.param_cb[pbase_v[k]]) {
                     uint32_t lu = 0xFFFFFFFFu;
                     Opnd op = {OK_REG, 0, pbase_v[k], 0, 0};
@@ -1735,7 +1979,7 @@ struct SassEmitter {
                     last_ur = s_uiadd3_64(ur,      pbase_ur[pin_ai[p]], pin_ad[p]);
                     last_ur = s_uiadd3_64(ur + 2u, pbase_ur[pin_bi[p]], pin_bd[p]);
                 }
-                finish_ur_desc(last_ur, 8u);
+                finish_ur_desc(last_ur, 9u);
             }
             for (uint32_t i = last_non_term; i < be && st == GPUKC_OK; ++i)
                 emit_inst(ir, i, nb, be);

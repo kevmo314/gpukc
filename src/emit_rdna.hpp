@@ -475,6 +475,8 @@ struct RdnaEmitter {
                 break;
             case SR_LANEID:
                 vop3(0x31F, vd, 0xC1u, 0x80u); break; // v_mbcnt_lo_u32_b32 vd, -1, 0
+            case SR_CLUSTER_CTARANK:
+                st = GPUKC_ERR_UNSUPPORTED_OP; break;
             default: v_mov_imm(vd, 0); break;
         }
     }
@@ -1029,6 +1031,7 @@ struct RdnaEmitter {
                 uint32_t b_r = load_op(ir, in.src[1], 1); vop3(0x212, vd, 0x106u, 0x107u, 0x100u + b_r); break;
             }
             case OP_CVT: {
+                if (in.sub == 1u) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
                 uint8_t dt = in.ty, st_t = in.src_ty;
                 if (dt == T_F64 || st_t == T_F64) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
                 uint32_t a = load_op(ir, in.src[0], 1);
