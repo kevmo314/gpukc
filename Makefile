@@ -7,7 +7,7 @@ NVCC      ?= $(shell command -v nvcc 2>/dev/null || echo /usr/local/cuda/bin/nvc
 CUDA_ARCH ?= sm_89
 
 B := build
-HDRS := include/gpukc.h src/defs.hpp src/ptx_ir.hpp src/emit_rdna.hpp \
+HDRS := include/gpukc.h src/ptx_ir.hpp src/emit_rdna.hpp \
         src/emit_sass.hpp src/pipeline.hpp src/elf_wrap.hpp
 KERNELS := $(if $(wildcard $(ROCM_CXX)),$(B)/gpukc_kernel.hsaco) \
            $(if $(wildcard $(NVCC)),$(B)/gpukc_kernel.cubin)

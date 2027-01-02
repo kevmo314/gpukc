@@ -1,7 +1,57 @@
 #pragma once
-#include "defs.hpp"
+#include <gpukc.h>
+
+#if defined(__CUDACC__)
+#define HD       __host__ __device__
+#define HD_FAST  __host__ __device__ __forceinline__
+#define HD_STAGE __host__ __device__ __noinline__
+#define KERNEL   __global__
+#elif defined(__HIP__) || defined(__HIPCC__)
+#define HD       __attribute__((host, device))
+#define HD_FAST  __attribute__((host, device, always_inline)) inline
+#define HD_STAGE __attribute__((host, device, noinline))
+#define KERNEL   __attribute__((global))
+#else
+#define HD
+#define HD_FAST  __attribute__((always_inline)) inline
+#define HD_STAGE
+#define KERNEL
+#endif
 
 namespace gpukc {
+
+HD_FAST uint32_t gpu_tid() {
+#if defined(__CUDA_ARCH__)
+    return blockIdx.x * blockDim.x + threadIdx.x;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_workgroup_id_x() * __builtin_amdgcn_workgroup_size_x() + __builtin_amdgcn_workitem_id_x();
+#else
+    return 0;
+#endif
+}
+HD_FAST uint64_t gpu_atomic_add64(uint64_t* p, uint64_t v) {
+#if defined(__CUDA_ARCH__)
+    return uint64_t(atomicAdd(reinterpret_cast<unsigned long long*>(p), static_cast<unsigned long long>(v)));
+#else
+    return __atomic_fetch_add(p, v, __ATOMIC_RELAXED);
+#endif
+}
+HD_FAST uint32_t ctz64(uint64_t x) {
+#if defined(__CUDA_ARCH__)
+    return x ? uint32_t(__ffsll(static_cast<long long>(x)) - 1) : 64u;
+#else
+    return x ? uint32_t(__builtin_ctzll(x)) : 64u;
+#endif
+}
+HD_FAST void mem_zero(void* dst, size_t n) { uint8_t* d = static_cast<uint8_t*>(dst); for (size_t i = 0; i < n; ++i) d[i] = 0; }
+HD_FAST bool is_ws(char c)  { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+HD_FAST bool is_dig(char c) { return c >= '0' && c <= '9'; }
+HD_FAST bool is_hex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+HD_FAST bool is_id(char c)  { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '%'; }
+HD_FAST uint32_t hex_v(char c) { return c <= '9' ? uint32_t(c - '0') : (c <= 'F' ? uint32_t(c - 'A' + 10) : uint32_t(c - 'a' + 10)); }
+HD_FAST bool sv_eq(const char* a, uint32_t al, const char* b) { uint32_t i = 0; while (i < al && b[i]) { if (a[i] != b[i]) return false; ++i; } return i == al && b[i] == 0; }
+HD_FAST bool sv_eq2(const char* a, uint32_t al, const char* b, uint32_t bl) { if (al != bl) return false; for (uint32_t i = 0; i < al; ++i) if (a[i] != b[i]) return false; return true; }
+HD_FAST uint32_t fnv1a(const char* s, uint32_t n) { uint32_t h = 2166136261u; for (uint32_t i = 0; i < n; ++i) h = (h ^ uint8_t(s[i])) * 16777619u; return h; }
 
 static constexpr uint32_t MAX_SHARED   = 32;
 static constexpr uint32_t MAX_REG_GRPS = 32;
@@ -159,14 +209,7 @@ struct PtxIr {
                op == OP_AND || op == OP_OR || op == OP_XOR || op == OP_NOT || op == OP_SHL || op == OP_SHR ||
                op == OP_MIN || op == OP_MAX || op == OP_ABS || op == OP_NEG || op == OP_MOV || op == OP_CVT || op == OP_SELP;
     }
-    HD_FAST uint32_t unroll_override(uint32_t def_u) const {
-        uint32_t k = (tune_flags >> 4) & 7u;
-        if (k == 1u) return 1u;
-        if (k == 2u) return 2u;
-        if (k == 3u) return 4u;
-        if (k == 4u) return 8u;
-        return def_u;
-    }
+    HD_FAST uint32_t unroll_override(uint32_t def_u) const { uint32_t k = (tune_flags >> 4) & 7u; return (k >= 1u && k <= 4u) ? (1u << (k - 1u)) : def_u; }
     HD_FAST uint16_t alloc_vreg(uint8_t ty) {
         uint16_t v = nvreg++;
         vty[v] = ty; param_cb[v] = 0; param_sg[v] = 0;
@@ -229,33 +272,18 @@ struct PtxIr {
     HD_FAST bool peek_ch(char c) { skip_ws(); return pos < tlen && text[pos] == c; }
     HD_FAST bool eat_ch(char c)  { skip_ws(); if (pos < tlen && text[pos] == c) { pos++; return true; } return false; }
 
-    HD_FAST bool read_tok(uint32_t& off, uint32_t& len) {
-        skip_ws();
-        off = pos;
-        while (pos < tlen && (is_id(text[pos]) || text[pos] == '.')) pos++;
-        len = pos - off;
-        return len > 0;
-    }
-
-    HD_FAST bool read_op_tok(uint32_t& off, uint32_t& len) {
-        skip_ws();
-        off = pos;
-        while (pos < tlen && (is_id(text[pos]) || text[pos] == '.' ||
-               (text[pos] == ':' && pos + 1 < tlen && text[pos + 1] == ':'))) {
-            if (text[pos] == ':') pos += 2; else pos++;
+    // mode: 0=ident, 1=tok (ident + '.'), 2=op_tok (ident + '.' + '::')
+    HD_FAST bool read_tok(uint32_t& off, uint32_t& len, uint8_t mode = 1) {
+        skip_ws(); off = pos;
+        while (pos < tlen) {
+            char c = text[pos];
+            if (is_id(c) || (mode >= 1 && c == '.')) pos++;
+            else if (mode == 2 && c == ':' && pos + 1 < tlen && text[pos + 1] == ':') pos += 2;
+            else break;
         }
         len = pos - off;
         return len > 0;
     }
-
-    HD_FAST bool read_ident(uint32_t& off, uint32_t& len) {
-        skip_ws();
-        off = pos;
-        while (pos < tlen && is_id(text[pos])) pos++;
-        len = pos - off;
-        return len > 0;
-    }
-
     HD_FAST void skip_line() { while (pos < tlen && text[pos] != '\n') pos++; }
     HD_FAST void skip_stmt() {
         int br = 0;
@@ -275,8 +303,8 @@ struct PtxIr {
         return T_NONE;
     }
 
-    HD_FAST bool parse_u64(uint64_t& out, bool& is_flt_hex) {
-        skip_ws(); is_flt_hex = false;
+    HD_FAST bool parse_u64(uint64_t& out) {
+        skip_ws();
         if (pos >= tlen) return false;
         bool neg = false;
         if (text[pos] == '-') { neg = true; pos++; }
@@ -284,16 +312,14 @@ struct PtxIr {
         if (pos >= tlen || !is_dig(text[pos])) return false;
         uint64_t v = 0;
         if (text[pos] == '0' && pos + 1 < tlen && (text[pos + 1] == 'x' || text[pos + 1] == 'X' || text[pos + 1] == 'f' || text[pos + 1] == 'F' || text[pos + 1] == 'd' || text[pos + 1] == 'D')) {
-            char tag = text[pos + 1];
-            is_flt_hex = (tag == 'f' || tag == 'F' || tag == 'd' || tag == 'D');
             pos += 2;
-            while (pos < tlen && is_hex(text[pos])) { v = (v << 4) | hex_v(text[pos++]); }
+            while (pos < tlen && is_hex(text[pos])) v = (v << 4) | hex_v(text[pos++]);
         } else {
             while (pos < tlen && is_dig(text[pos])) v = v * 10 + uint64_t(text[pos++] - '0');
         }
         while (pos < tlen && (text[pos] == 'U' || text[pos] == 'u' || text[pos] == 'L' || text[pos] == 'l')) pos++;
         if (pos < tlen && text[pos] == '.') return false; // reject decimal float literals cleanly
-        out = neg ? uint64_t(-int64_t(v)) : v;
+        out = neg ? (0ull - v) : v;
         return true;
     }
 
@@ -348,7 +374,7 @@ struct PtxIr {
             if (pos < tlen && text[pos] == '.') {
                 uint32_t o, l; read_tok(o, l);
                 if (sv_eq(text + o, l, ".align")) {
-                    uint64_t a = 1; bool fh; if (!parse_u64(a, fh)) return GPUKC_ERR_PARSE;
+                    uint64_t a = 1; if (!parse_u64(a)) return GPUKC_ERR_PARSE;
                     align = uint32_t(a);
                 } else {
                     uint8_t t = parse_ty(text + o + 1, l - 1);
@@ -357,11 +383,11 @@ struct PtxIr {
             } else break;
         }
         uint32_t no, nl;
-        if (!read_ident(no, nl)) return GPUKC_ERR_PARSE;
+        if (!read_tok(no, nl, 0)) return GPUKC_ERR_PARSE;
         uint64_t cnt = 1;
         if (eat_ch('[')) {
             if (peek_ch(']')) cnt = 0;
-            else { bool fh; if (!parse_u64(cnt, fh)) return GPUKC_ERR_PARSE; }
+            else if (!parse_u64(cnt)) return GPUKC_ERR_PARSE;
             if (!eat_ch(']')) return GPUKC_ERR_PARSE;
         }
         if (!eat_ch(';')) return GPUKC_ERR_PARSE;
@@ -385,11 +411,11 @@ struct PtxIr {
         if (ty == T_NONE) return GPUKC_ERR_PARSE;
         while (pos < tlen) {
             uint32_t no, nl;
-            if (!read_ident(no, nl)) return GPUKC_ERR_PARSE;
+            if (!read_tok(no, nl, 0)) return GPUKC_ERR_PARSE;
             uint32_t cnt = 1;
             if (eat_ch('<')) {
-                uint64_t c = 0; bool fh;
-                if (!parse_u64(c, fh) || !eat_ch('>')) return GPUKC_ERR_PARSE;
+                uint64_t c = 0;
+                if (!parse_u64(c) || !eat_ch('>')) return GPUKC_ERR_PARSE;
                 if (c == 0 || c > MAX_VREGS || c > uint64_t(MAX_VREGS - nvreg)) return GPUKC_ERR_OUT_OF_SCRATCH;
                 cnt = uint32_t(c);
             }
@@ -412,7 +438,7 @@ struct PtxIr {
             if (!eat_ch('[')) return GPUKC_ERR_PARSE;
             skip_ws();
             uint32_t o, l;
-            if (!read_ident(o, l)) return GPUKC_ERR_PARSE;
+            if (!read_tok(o, l, 0)) return GPUKC_ERR_PARSE;
             int32_t vr = (text[o] == '%') ? find_vreg(text + o, l) : -1;
             int32_t pr = (vr < 0) ? find_param(o, l) : -1;
             int32_t sh = (vr < 0 && pr < 0) ? find_shared(o, l) : -1;
@@ -423,9 +449,9 @@ struct PtxIr {
             skip_ws();
             if (pos < tlen && (text[pos] == '+' || text[pos] == '-')) {
                 bool neg = (text[pos++] == '-');
-                uint64_t off = 0; bool fh;
-                if (!parse_u64(off, fh)) return GPUKC_ERR_PARSE;
-                op.lo = neg ? uint32_t(-int32_t(off)) : uint32_t(off);
+                uint64_t off = 0;
+                if (!parse_u64(off)) return GPUKC_ERR_PARSE;
+                op.lo = neg ? (0u - uint32_t(off)) : uint32_t(off);
             }
             if (!eat_ch(']')) return GPUKC_ERR_PARSE;
             return GPUKC_OK;
@@ -434,8 +460,8 @@ struct PtxIr {
         else if (text[pos] == '-' && pos + 1 < tlen && !is_dig(text[pos + 1])) { op.neg = 1; pos++; skip_ws(); }
 
         if (text[pos] == '-' || text[pos] == '+' || is_dig(text[pos])) {
-            uint64_t v = 0; bool fh = false;
-            if (!parse_u64(v, fh)) return GPUKC_ERR_PARSE;
+            uint64_t v = 0;
+            if (!parse_u64(v)) return GPUKC_ERR_PARSE;
             op.lo = uint32_t(v); op.hi = uint32_t(v >> 32);
             bool fits32 = (op.hi == 0) || (op.hi == 0xFFFFFFFFu && (op.lo & 0x80000000u) != 0);
             op.kind = fits32 ? OK_IMM32 : OK_IMM64;
@@ -490,15 +516,15 @@ struct PtxIr {
                     read_tok(o, l);
                     if (sv_eq(text + o, l, ".ptr")) is_ptr = true;
                     else if (sv_eq(text + o, l, ".align")) {
-                        uint64_t a; bool fh; if (!parse_u64(a, fh)) return GPUKC_ERR_PARSE;
+                        uint64_t a; if (!parse_u64(a)) return GPUKC_ERR_PARSE;
                         if (!is_ptr && a > 0 && a <= 64u) align = uint32_t(a);
                     } else { uint8_t t = parse_ty(text + o + 1, l - 1); if (t != T_NONE) ty = t; }
                 } else break;
             }
             uint32_t no, nl;
-            if (!read_ident(no, nl)) return GPUKC_ERR_PARSE;
+            if (!read_tok(no, nl, 0)) return GPUKC_ERR_PARSE;
             uint64_t cnt = 1;
-            if (eat_ch('[')) { bool fh; if (!parse_u64(cnt, fh) || !eat_ch(']')) return GPUKC_ERR_PARSE; }
+            if (eat_ch('[')) { if (!parse_u64(cnt) || !eat_ch(']')) return GPUKC_ERR_PARSE; }
             if (cnt == 0 || cnt > 4096u) return GPUKC_ERR_OUT_OF_SCRATCH;
             uint32_t sz = ty_bytes(ty) * uint32_t(cnt);
             if (!align) align = ty_bytes(ty);
@@ -522,14 +548,14 @@ struct PtxIr {
         if (eat_ch('@')) {
             if (eat_ch('!')) in.pred_inv = 1;
             uint32_t po, pl;
-            if (!read_ident(po, pl)) return GPUKC_ERR_PARSE;
+            if (!read_tok(po, pl, 0)) return GPUKC_ERR_PARSE;
             int32_t pv = find_vreg(text + po, pl);
             if (pv < 0) return GPUKC_ERR_PARSE;
             in.pred_vid = uint16_t(pv);
         }
 
         uint32_t mo, ml;
-        if (!read_op_tok(mo, ml)) return GPUKC_ERR_PARSE;
+        if (!read_tok(mo, ml, 2)) return GPUKC_ERR_PARSE;
         const char* ms = text + mo;
 
         // Split opcode.mod1.mod2... into parts
@@ -898,7 +924,7 @@ struct PtxIr {
             if (sv_eq(text + o, l, ".shared")) { GpukcStatus st = parse_shared_decl(); if (st != GPUKC_OK) return st; continue; }
             if (sv_eq(text + o, l, ".entry")) {
                 uint32_t eo, el;
-                if (!read_ident(eo, el) || el >= 64u) { err_det = line << 16; return GPUKC_ERR_PARSE; }
+                if (!read_tok(eo, el, 0) || el >= 64u) { err_det = line << 16; return GPUKC_ERR_PARSE; }
                 for (uint32_t i = 0; i < el; ++i) entry_name[i] = text[eo + i];
                 entry_name[el] = 0;
                 GpukcStatus st = parse_entry_params();
@@ -910,9 +936,9 @@ struct PtxIr {
                         uint32_t doff, dlen; read_tok(doff, dlen);
                         if (sv_eq(text + doff, dlen, ".maxntid") || sv_eq(text + doff, dlen, ".reqntid")) {
                             bool req = sv_eq(text + doff, dlen, ".reqntid");
-                            uint64_t x = 1, y = 1, z = 1; bool fh;
-                            if (parse_u64(x, fh)) {
-                                if (eat_ch(',')) { parse_u64(y, fh); if (eat_ch(',')) parse_u64(z, fh); }
+                            uint64_t x = 1, y = 1, z = 1;
+                            if (parse_u64(x)) {
+                                if (eat_ch(',')) { parse_u64(y); if (eat_ch(',')) parse_u64(z); }
                                 uint64_t tot = x * y * z;
                                 if (x >= 1u && y >= 1u && z >= 1u && tot >= 1u && tot <= 1024u) {
                                     max_ntid_x = uint16_t(x); max_ntid_y = uint16_t(y); max_ntid_z = uint16_t(z);
@@ -978,6 +1004,13 @@ struct PtxIr {
         }
         if (depth != 0) { err_det = line << 16; return GPUKC_ERR_PARSE; }
         if (!need_new_bb) bb_end[nbb - 1] = ninst;
+        if (ninst > 0 && inst[ninst - 1].op == OP_BRA && inst[ninst - 1].pred_vid != 0xFFFFu) {
+            if (nbb >= MAX_BBS || ninst >= MAX_INSTS) return GPUKC_ERR_OUT_OF_SCRATCH;
+            bb_start[nbb] = ninst;
+            Inst& r = inst[ninst]; mem_zero(&r, sizeof(r));
+            r.op = OP_RET; r.pred_vid = 0xFFFFu; r.dst_pred = 0xFFFFu; r.bb = nbb;
+            bb_end[nbb] = ++ninst; nbb++;
+        }
 
         // Resolve branch targets & verify labels
         for (uint32_t i = 0; i < ninst; ++i) {
@@ -987,7 +1020,20 @@ struct PtxIr {
                 inst[i].src[0].id = lbl_bb[li];
             }
         }
-        return build_cfg();
+        if (target_arch == GPUKC_TARGET_SM90 && has_tma) {
+            // Hopper reserves SMEM [0..0x3ff] (.nv.reservedSmem.offset0); declare it in static .nv.shared just like ptxas.
+            for (uint32_t k = 0; k < nshared; ++k) if (shared[k].size > 0) shared[k].off += 1024u;
+            shared_bytes += 1024u;
+        }
+        for (uint32_t k = 0; k < nshared; ++k) if (shared[k].size == 0) {
+            uint32_t ea = shared[k].align > 16u ? shared[k].align : 16u;
+            uint32_t off = (shared_bytes + ea - 1u) & ~(ea - 1u);
+            shared[k].off = off;
+            if (off > shared_bytes) shared_bytes = off;
+        }
+        compute_cfg();
+        opt_ir();
+        return GPUKC_OK;
     }
 
     HD_STAGE void compute_cfg() {
@@ -1035,24 +1081,6 @@ struct PtxIr {
             for (uint32_t v = bs_pop_first(sm); v != 0xFFFFFFFFu; v = bs_pop_first(sm))
                 if (rpos[v] <= ri) has_backedge = 1;
         }
-    }
-
-    HD_STAGE GpukcStatus build_cfg() {
-        bool rsv_smem = (target_arch == GPUKC_TARGET_SM90 && has_tma);
-        if (rsv_smem) {
-            // Hopper reserves SMEM [0..0x3ff] (.nv.reservedSmem.offset0); declare it in static .nv.shared just like ptxas.
-            for (uint32_t k = 0; k < nshared; ++k) if (shared[k].size > 0) shared[k].off += 1024u;
-            shared_bytes += 1024u;
-        }
-        for (uint32_t k = 0; k < nshared; ++k) if (shared[k].size == 0) {
-            uint32_t ea = shared[k].align > 16u ? shared[k].align : 16u;
-            uint32_t off = (shared_bytes + ea - 1u) & ~(ea - 1u);
-            shared[k].off = off;
-            if (off > shared_bytes) shared_bytes = off;
-        }
-        compute_cfg();
-        opt_ir();
-        return GPUKC_OK;
     }
 
     HD_FAST static uint8_t inst_lat(const Inst& in) {
@@ -1737,33 +1765,6 @@ struct PtxIr {
         }
     }
 
-    HD_STAGE void compute_non_uniform(uint64_t non_u[VREG_WORDS]) const {
-        for (uint32_t w = 0; w < VREG_WORDS; ++w) non_u[w] = 0;
-        uint16_t rd[10], wr[5]; uint8_t nrd, nwr;
-        bool chg = true;
-        for (uint32_t iter = 0; chg && iter <= nvreg; ++iter) {
-            chg = false;
-            for (uint32_t ri = 0; ri < rpo_n; ++ri) {
-                uint32_t b = rpo[ri];
-                for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
-                    const Inst& in = inst[i];
-                    inst_rw(in, rd, wr, nrd, nwr);
-                    bool bad = (in.pred_vid != 0xFFFFu || in.op == OP_LD_GLOBAL || in.op == OP_LD_SHARED ||
-                                in.op == OP_ATOM_GLOBAL || in.op == OP_ATOM_SHARED || in.op == OP_SHFL || in.op == OP_WGMMA ||
-                                in.op == OP_ELECT || in.op == OP_MBAR || in.op == OP_TMA_LDG || in.op == OP_TMA_STG || in.op == OP_STSM || in.op == OP_SETMAXNREG);
-                    for (uint32_t s = 0; s < in.nsrc && !bad; ++s)
-                        if (in.src[s].kind == OK_SREG && (in.src[s].id <= SR_TID_Z || in.src[s].id == SR_LANEID)) bad = true;
-                    for (uint8_t k = 0; k < nrd && !bad; ++k) if (rd[k] < nvreg && bs_get(non_u, rd[k])) bad = true;
-                    if (bad) {
-                        for (uint8_t k = 0; k < nwr; ++k)
-                            if (wr[k] < nvreg && !bs_get(non_u, wr[k])) { bs_set(non_u, wr[k]); chg = true; }
-                    }
-                }
-            }
-        }
-        if (chg) for (uint32_t w = 0; w < VREG_WORDS; ++w) non_u[w] = ~0ull;
-    }
-
     // True if any OP_ST_GLOBAL/OP_ATOM_GLOBAL can reach any OP_BAR (so RDNA barriers need vscnt + gl0_inv)
     HD_STAGE bool bar_needs_vscnt() const {
         if (!has_barrier) return false;
@@ -1781,8 +1782,29 @@ struct PtxIr {
     // Conservatively prove whether every conditional branch/exit/skip-branch reaching any OP_BAR is uniform
     HD_STAGE bool all_barriers_convergent() const {
         if (!has_barrier) return true;
-        uint64_t non_u[VREG_WORDS], reach_bar[4];
-        compute_non_uniform(non_u);
+        uint64_t non_u[VREG_WORDS] = {}, reach_bar[4];
+        uint16_t rd[10], wr[5]; uint8_t nrd, nwr;
+        bool chg = true;
+        for (uint32_t iter = 0; chg && iter <= nvreg; ++iter) {
+            chg = false;
+            for (uint32_t ri = 0; ri < rpo_n; ++ri) {
+                uint32_t b = rpo[ri];
+                for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
+                    const Inst& in = inst[i];
+                    inst_rw(in, rd, wr, nrd, nwr);
+                    bool bad = (in.pred_vid != 0xFFFFu || in.op == OP_LD_GLOBAL || in.op == OP_LD_SHARED ||
+                                in.op == OP_ATOM_GLOBAL || in.op == OP_ATOM_SHARED || in.op == OP_SHFL || in.op == OP_WGMMA ||
+                                in.op == OP_ELECT || in.op == OP_MBAR || in.op == OP_TMA_LDG || in.op == OP_TMA_STG || in.op == OP_STSM || in.op == OP_SETMAXNREG);
+                    for (uint32_t s = 0; s < in.nsrc && !bad; ++s)
+                        if (in.src[s].kind == OK_SREG && (in.src[s].id <= SR_TID_Z || in.src[s].id == SR_LANEID)) bad = true;
+                    for (uint8_t k = 0; k < nrd && !bad; ++k) if (rd[k] < nvreg && bs_get(non_u, rd[k])) bad = true;
+                    if (bad)
+                        for (uint8_t k = 0; k < nwr; ++k)
+                            if (wr[k] < nvreg && !bs_get(non_u, wr[k])) { bs_set(non_u, wr[k]); chg = true; }
+                }
+            }
+        }
+        if (chg) return false;
         mark_reach(bb_barrier, reach_bar);
         for (uint32_t ri = 0; ri < rpo_n; ++ri) {
             uint32_t b = rpo[ri];
