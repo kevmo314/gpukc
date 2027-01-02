@@ -1779,43 +1779,71 @@ struct PtxIr {
         return false;
     }
 
-    // Conservatively prove whether every conditional branch/exit/skip-branch reaching any OP_BAR is uniform
-    HD_STAGE bool all_barriers_convergent() const {
-        if (!has_barrier) return true;
-        uint64_t non_u[VREG_WORDS] = {}, reach_bar[4];
+    // Compute per-BB warp-divergence entry mask `bb_div_out` (for eliminating redundant WARPSYNCs).
+    HD_STAGE void compute_bb_div(uint64_t* bb_div_out) const {
+        uint64_t non_u[VREG_WORDS] = {}, tid_al32[VREG_WORDS] = {}, bb_div[4] = {};
+        for (uint32_t g = 0; g < nwg_grp; ++g)
+            for (uint32_t k = 0; k < wg_grp_cnt[g]; ++k)
+                if (wg_grp[g][k] < nvreg) bs_set(non_u, wg_grp[g][k]);
+        bool is_1d = (is_reqntid && max_ntid_x > 0u && max_ntid_y <= 1u && max_ntid_z <= 1u);
         uint16_t rd[10], wr[5]; uint8_t nrd, nwr;
         bool chg = true;
-        for (uint32_t iter = 0; chg && iter <= nvreg; ++iter) {
+        for (uint32_t iter = 0; chg && iter <= nvreg + nbb + 2u; ++iter) {
             chg = false;
             for (uint32_t ri = 0; ri < rpo_n; ++ri) {
                 uint32_t b = rpo[ri];
+                bool div = bs_get(bb_div, b);
                 for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
                     const Inst& in = inst[i];
                     inst_rw(in, rd, wr, nrd, nwr);
-                    bool bad = (in.pred_vid != 0xFFFFu || in.op == OP_LD_GLOBAL || in.op == OP_LD_SHARED ||
+                    bool bad = (div || in.pred_vid != 0xFFFFu || in.op == OP_LD_GLOBAL || in.op == OP_LD_SHARED ||
                                 in.op == OP_ATOM_GLOBAL || in.op == OP_ATOM_SHARED || in.op == OP_SHFL || in.op == OP_WGMMA ||
-                                in.op == OP_ELECT || in.op == OP_MBAR || in.op == OP_TMA_LDG || in.op == OP_TMA_STG || in.op == OP_STSM || in.op == OP_SETMAXNREG);
+                                in.op == OP_ELECT || (in.op == OP_MBAR && in.sub != 3u) ||
+                                in.op == OP_TMA_LDG || in.op == OP_TMA_STG || in.op == OP_STSM || in.op == OP_SETMAXNREG);
                     for (uint32_t s = 0; s < in.nsrc && !bad; ++s)
                         if (in.src[s].kind == OK_SREG && (in.src[s].id <= SR_TID_Z || in.src[s].id == SR_LANEID)) bad = true;
                     for (uint8_t k = 0; k < nrd && !bad; ++k) if (rd[k] < nvreg && bs_get(non_u, rd[k])) bad = true;
+                    // 1D CTA (.reqntid) warp-aligned tid.x: (tid.x +/- 32k) has lane in 0..31, so unsigned >> (>=5) and (< / >= 32k) are warp-uniform
+                    if (is_1d && !div && in.pred_vid == 0xFFFFu && in.dst.kind == OK_REG && in.dst.id < nvreg &&
+                        in.dst_pred == 0xFFFFu && def_cnt[in.dst.id] == 1u) {
+                        uint16_t dv = in.dst.id;
+                        if (in.op == OP_MOV && in.nsrc == 1u && !in.src[0].neg && in.src[0].kind == OK_SREG && in.src[0].id == SR_TID_X) {
+                            if (!bs_get(tid_al32, dv)) { bs_set(tid_al32, dv); chg = true; }
+                        } else if ((in.op == OP_ADD || in.op == OP_SUB) && !is_64(in.ty) && !is_f(in.ty) &&
+                                   in.nsrc == 2u && !in.src[0].neg && !in.src[1].neg &&
+                                   in.src[0].kind == OK_REG && in.src[0].id < nvreg && bs_get(tid_al32, in.src[0].id) &&
+                                   in.src[1].kind == OK_IMM32 && (in.src[1].lo & 31u) == 0u) {
+                            if (!bs_get(tid_al32, dv)) { bs_set(tid_al32, dv); chg = true; }
+                        } else if (in.op == OP_SHR && !is_64(in.ty) && !is_f(in.ty) && !is_sgn(in.ty) &&
+                                   in.nsrc == 2u && !in.src[0].neg && !in.src[1].neg &&
+                                   in.src[0].kind == OK_REG && in.src[0].id < nvreg && bs_get(tid_al32, in.src[0].id) &&
+                                   in.src[1].kind == OK_IMM32 && in.src[1].lo >= 5u && in.src[1].lo < 32u) {
+                            bad = false;
+                        } else if (in.op == OP_SETP && !is_64(in.ty) && !is_f(in.ty) && (in.sub == CMP_LT || in.sub == CMP_GE) &&
+                                   in.nsrc == 2u && !in.src[0].neg && !in.src[1].neg &&
+                                   in.src[0].kind == OK_REG && in.src[0].id < nvreg && bs_get(tid_al32, in.src[0].id) &&
+                                   in.src[1].kind == OK_IMM32 && (in.src[1].lo & 31u) == 0u) {
+                            bad = false;
+                        }
+                    }
                     if (bad)
                         for (uint8_t k = 0; k < nwr; ++k)
                             if (wr[k] < nvreg && !bs_get(non_u, wr[k])) { bs_set(non_u, wr[k]); chg = true; }
+                    if (in.pred_vid != 0xFFFFu && (in.op == OP_BRA || in.op == OP_RET || !sass_can_native_pred(in))) {
+                        if (in.pred_vid >= nvreg || bs_get(non_u, in.pred_vid)) div = true;
+                    } else if (in.pred_vid == 0xFFFFu &&
+                               (in.op == OP_BAR || in.op == OP_STSM || in.op == OP_SHFL || (in.op == OP_WGMMA && in.sub == 0u))) {
+                        div = false;
+                    }
+                }
+                if (div) {
+                    uint64_t sm[4] = {succ[b][0], succ[b][1], succ[b][2], succ[b][3]};
+                    for (uint32_t s = bs_pop_first(sm); s != 0xFFFFFFFFu; s = bs_pop_first(sm))
+                        if (!bs_get(bb_div, s)) { bs_set(bb_div, s); chg = true; }
                 }
             }
         }
-        if (chg) return false;
-        mark_reach(bb_barrier, reach_bar);
-        for (uint32_t ri = 0; ri < rpo_n; ++ri) {
-            uint32_t b = rpo[ri];
-            if (!bs_get(reach_bar, b)) continue;
-            for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
-                const Inst& in = inst[i];
-                if (in.pred_vid != 0xFFFFu && (in.op == OP_BRA || in.op == OP_RET || !sass_can_native_pred(in)))
-                    if (in.pred_vid >= nvreg || bs_get(non_u, in.pred_vid)) return false;
-            }
-        }
-        return true;
+        for (uint32_t w = 0; w < 4u; ++w) bb_div_out[w] = chg ? ~0ull : bb_div[w];
     }
 
     HD_STAGE void opt_ir() {
@@ -2136,7 +2164,7 @@ struct PtxIr {
 
     HD_STAGE bool alloc_regs(uint32_t base_reg, uint32_t max_phys, bool use_sg_params = false, bool use_cb_params = false,
                              const uint8_t* tid_reg = nullptr, const uint8_t* ctaid_sg = nullptr,
-                             bool use_pred_fuse = false) {
+                             bool use_pred_fuse = false, bool stsm_hi = true) {
         for (uint32_t v = 0; v < nvreg; ++v) preg[v] = preg_hi[v] = param_sg[v] = 0;
         uint32_t nw = (nvreg + 63u) >> 6;
         if (!compute_liveness()) return false;
@@ -2184,7 +2212,7 @@ struct PtxIr {
         // live_in/live_out are dead now -> reuse union storage for linear scan
         auto& q_lead = a_qlead; auto& q_idx = a_qidx; auto& q_mem = a_qmem;
         auto& peer = a_peer; auto& peer2 = a_peer2; auto& coal = a_coal; auto& ord = a_ord; auto& reg_end = a_rend;
-        uint32_t nquad = 0;
+        uint32_t nquad = 0; uint64_t q_stsm = 0;
         for (uint32_t v = 0; v < nvreg; ++v) { q_lead[v] = q_idx[v] = peer[v] = peer2[v] = coal[v] = 0xFFFFu; }
         lin = 0;
         for (uint32_t ri = 0; ri < rpo_n; ++ri) {
@@ -2207,8 +2235,11 @@ struct PtxIr {
                                 if (iv_s[vv] < iv_s[ld]) iv_s[ld] = iv_s[vv];
                                 if (iv_e[vv] > iv_e[ld]) iv_e[ld] = iv_e[vv];
                             }
+                            if (in.op == OP_STSM) q_stsm |= (1ull << nquad);
                             nquad++;
                         }
+                    } else if (in.op == OP_STSM && ld < nvreg && q_idx[ld] != 0xFFFFu) {
+                        q_stsm |= (1ull << q_idx[ld]);
                     }
                 }
                 if (!use_cb_params && (in.op == OP_FMA || in.op == OP_MAD) && is_f(in.ty) && !is_64(in.ty) &&
@@ -2306,7 +2337,9 @@ struct PtxIr {
         sort_by_iv_s(qord, nquad, true);
         for (uint32_t i = 0; i < nquad; ++i) {
             uint16_t qi = qord[i], ld = q_mem[qi][0];
-            if (!alloc_blk(iv_s[ld], iv_e[ld], 4u, 4u, base_reg, q_mem[qi])) return false;
+            uint32_t qmin = (stsm_hi && has_reg_reconfig && ((q_stsm >> qi) & 1ull) && base_reg < 40u) ? 40u : base_reg;
+            if (!alloc_blk(iv_s[ld], iv_e[ld], 4u, 4u, qmin, q_mem[qi]) &&
+                !(qmin > base_reg && alloc_blk(iv_s[ld], iv_e[ld], 4u, 4u, base_reg, q_mem[qi]))) return false;
         }
 
         // 2) Linear scan over scalar (w=1) and 64-bit pair (w=2) intervals, backfilling around blocks
