@@ -240,11 +240,12 @@ struct PtxIr {
         uint16_t d = in.dst.id;
         for (uint32_t k = ii + 1u; k < bb_e; ++k) {
             const Inst& nk = inst[k];
-            if ((nk.op == OP_BRA && nk.pred_vid == d) ||
+            if (((nk.op == OP_BRA || (is_sass && nk.op == OP_RET)) && nk.pred_vid == d) ||
+                (is_sass && nk.pred_vid == d && nk.op != OP_BAR && sass_can_native_pred(nk)) ||
                 (nk.op == OP_SELP && nk.pred_vid == 0xFFFFu && nk.src[2].kind == OK_REG && nk.src[2].id == d && !nk.src[2].neg) ||
                 (nk.op == OP_SETP && nk.pred_vid == 0xFFFFu && nk.src_ty != 0 && nk.nsrc >= 3 && !is_64(nk.ty) && nk.src[2].kind == OK_REG && nk.src[2].id == d && !nk.src[2].neg))
                 return true;
-            if (inst_clobbers_pred(nk, is_sass)) return false;
+            if (inst_clobbers_pred(nk, is_sass) || (nk.op == OP_BAR && nk.sub >= 2u)) return false;
         }
         return false;
     }
@@ -1335,12 +1336,51 @@ struct PtxIr {
             }
             h[i] = best;
         }
-        // Forward list scheduling with live-load pressure throttle
+        // Forward list scheduling with live-load and register-pressure throttle
         static constexpr uint16_t S_LIM_R[4] = {10, 6, 12, 16}, G_LIM_R[4] = {12, 8, 12, 20};
-        static constexpr uint16_t S_LIM_S[4] = {6, 10, 12, 16}, G_LIM_S[4] = {8, 12, 16, 24};
+        static constexpr uint16_t S_LIM_S[4] = {6, 10, 12, 16}, G_LIM_S[4] = {16, 8, 12, 24};
         uint32_t ilvl = (tune_flags >> 2) & 3u;
         uint16_t lim_s = is_sass ? S_LIM_S[ilvl] : S_LIM_R[ilvl];
         uint16_t lim_g = is_sass ? G_LIM_S[ilvl] : G_LIM_R[ilvl];
+        bool rp_on = is_sass && !has_wgmma && smode != 2u;
+        auto& v_rem = o_dcnt; auto& v_flg = o_a16; // bit0: defd_in_reg, bit1: currently_live
+        int32_t cur_live = 0;
+        if (rp_on) {
+            for (uint32_t v = 0; v < nvreg; ++v) { v_rem[v] = 0; v_flg[v] = 0; }
+            for (uint32_t i = 0; i < n; ++i) {
+                inst_rw(inst[rs + i], rdi, wri, nrdi, nwri);
+                for (uint8_t a = 0; a < nrdi; ++a) {
+                    uint16_t v = rdi[a];
+                    if (v < nvreg && !param_cb[v] && vty[v] != T_PRED) {
+                        if (!v_rem[v] && !(v_flg[v] & 1u)) { cur_live += is_64(vty[v]) ? 2 : 1; v_flg[v] |= 2u; }
+                        v_rem[v]++;
+                    }
+                }
+                for (uint8_t a = 0; a < nwri; ++a) {
+                    uint16_t v = wri[a];
+                    if (v < nvreg && !param_cb[v] && vty[v] != T_PRED) v_flg[v] |= 1u;
+                }
+            }
+        }
+        auto net_reg = [&](uint32_t i) -> int32_t {
+            inst_rw(inst[rs + i], rdi, wri, nrdi, nwri);
+            int32_t d = 0;
+            for (uint8_t a = 0; a < nwri; ++a) {
+                uint16_t v = wri[a];
+                if (v < nvreg && !param_cb[v] && vty[v] != T_PRED && !(v_flg[v] & 2u)) d += is_64(vty[v]) ? 2 : 1;
+            }
+            for (uint8_t a = 0; a < nrdi; ++a) {
+                uint16_t v = rdi[a];
+                if (v >= nvreg || param_cb[v] || vty[v] == T_PRED) continue;
+                bool dup = false;
+                for (uint8_t b = 0; b < a; ++b) if (rdi[b] == v) { dup = true; break; }
+                if (dup) continue;
+                uint16_t uc = 0; for (uint8_t b = a; b < nrdi; ++b) if (rdi[b] == v) uc++;
+                bool also_wr = false; for (uint8_t b = 0; b < nwri; ++b) if (wri[b] == v) { also_wr = true; break; }
+                if (v_rem[v] == uc && !also_wr) d -= is_64(vty[v]) ? 2 : 1;
+            }
+            return d;
+        };
         uint8_t last_wg_g = 0xFFu;
         uint64_t rdy[2] = {0, 0};
         for (uint32_t i = 0; i < n; ++i) if (!indeg[i]) rdy[i >> 6] |= (1ull << (i & 63u));
@@ -1357,14 +1397,15 @@ struct PtxIr {
                     }
                 }
             }
-            bool thr_s = (inflight_s >= lim_s), thr_g = (inflight_g >= lim_g);
-            auto try_pick = [&](bool only_ready_now, bool skip_thr) -> uint32_t {
+            bool thr_s = (inflight_s >= lim_s), thr_g = (inflight_g >= lim_g), thr_rp = (rp_on && cur_live >= 24);
+            auto try_pick = [&](bool only_ready_now, bool skip_thr, bool skip_grow) -> uint32_t {
                 uint32_t bp = 0xFFFFFFFFu;
                 for (uint32_t w = 0; w < 2u; ++w) {
                     uint64_t m = rdy[w];
                     while (m) {
                         uint32_t i = (w << 6) | ctz64(m); m &= m - 1;
                         if (skip_thr && is_ld[i] && ((!(is_ld[i] & 0x80u) && thr_s) || ((is_ld[i] & 0x80u) && thr_g))) continue;
+                        if (skip_grow && !is_ld[i] && net_reg(i) > 0) continue;
                         if (only_ready_now && est[i] > cur) continue;
                         bool better = (bp == 0xFFFFFFFFu);
                         if (!better) {
@@ -1382,10 +1423,27 @@ struct PtxIr {
                 }
                 return bp;
             };
-            if (pick == 0xFFFFFFFFu && (thr_s || thr_g)) pick = try_pick(true, true);
-            if (pick == 0xFFFFFFFFu && (thr_s || thr_g)) pick = try_pick(false, true);
-            if (pick == 0xFFFFFFFFu) pick = try_pick(true, false);
-            if (pick == 0xFFFFFFFFu) pick = try_pick(false, false);
+            if (pick == 0xFFFFFFFFu && thr_rp) pick = try_pick(true, thr_s || thr_g, true);
+            if (pick == 0xFFFFFFFFu && thr_rp && cur_live < 30) pick = try_pick(true, thr_s || thr_g, false);
+            if (pick == 0xFFFFFFFFu && thr_rp) pick = try_pick(false, thr_s || thr_g, true);
+            if (pick == 0xFFFFFFFFu && (thr_s || thr_g)) pick = try_pick(true, true, false);
+            if (pick == 0xFFFFFFFFu && (thr_s || thr_g)) pick = try_pick(false, true, false);
+            if (pick == 0xFFFFFFFFu) pick = try_pick(true, false, false);
+            if (pick == 0xFFFFFFFFu) pick = try_pick(false, false, false);
+            if (rp_on) {
+                cur_live += net_reg(pick);
+                inst_rw(inst[rs + pick], rdi, wri, nrdi, nwri);
+                for (uint8_t a = 0; a < nrdi; ++a) {
+                    uint16_t v = rdi[a];
+                    if (v < nvreg && !param_cb[v] && vty[v] != T_PRED && v_rem[v]) {
+                        if (--v_rem[v] == 0u) v_flg[v] &= uint8_t(~2u);
+                    }
+                }
+                for (uint8_t a = 0; a < nwri; ++a) {
+                    uint16_t v = wri[a];
+                    if (v < nvreg && !param_cb[v] && vty[v] != T_PRED) v_flg[v] |= 2u;
+                }
+            }
             if (est[pick] > cur) cur = est[pick];
             rdy[pick >> 6] &= ~(1ull << (pick & 63u));
             order[step] = uint8_t(pick);
@@ -1876,7 +1934,15 @@ struct PtxIr {
         for (uint32_t ri = 0; ri < rpo_n; ++ri) {
             uint32_t b = rpo[ri];
             if (!bs_get(reach_bar, b)) continue;
-            for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i)
+            bool succ_bar = false;
+            for (uint32_t w = 0; w < 4u; ++w) if (succ[b][w] & reach_bar[w]) succ_bar = true;
+            uint32_t lim = bb_end[b];
+            if (!succ_bar && bs_get(bb_barrier, b)) {
+                lim = bb_start[b];
+                for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i)
+                    if (inst[i].op == OP_BAR) lim = i;
+            }
+            for (uint32_t i = bb_start[b]; i < lim; ++i)
                 if (inst[i].op == OP_ST_GLOBAL || inst[i].op == OP_ATOM_GLOBAL) return true;
         }
         return false;
@@ -2055,74 +2121,29 @@ struct PtxIr {
                     } else if (in.ty == T_PRED && (in.op == OP_AND || in.op == OP_OR || in.op == OP_XOR)) {
                         int32_t k = find_fuse(i, OP_SETP, oth);
                         if (k >= 0) { inst[k].dst = in.dst; inst[k].src_ty = (in.op == OP_AND) ? 1u : (in.op == OP_OR ? 2u : 3u); inst[k].src[2] = {OK_REG, 0, oth, 0, 0}; inst[k].nsrc = 3; in.op = OP_NOP; chg = true; }
+                    } else if (target_arch >= GPUKC_TARGET_SM75 && (in.op == OP_FMA || in.op == OP_MAD) && in.ty == T_F32 && in.nsrc >= 3u) {
+                        for (uint32_t s = 0; s < 3u; ++s) {
+                            if (in.src[s].kind != OK_REG || in.src[s].neg) continue;
+                            uint16_t sv = in.src[s].id;
+                            if (dcnt[sv] != 1u || use_cnt[sv] != 1u) continue;
+                            for (int32_t k = int32_t(i) - 1; k >= int32_t(bb_start[b]); --k) {
+                                Inst& p = inst[k];
+                                if (p.op == OP_NEG && p.ty == T_F32 && p.pred_vid == 0xFFFFu && p.dst.kind == OK_REG && p.dst.id == sv &&
+                                    p.src[0].kind == OK_REG && !p.src[0].neg && !param_cb[p.src[0].id] && !in_wg(p.src[0].id)) {
+                                    uint16_t orig = p.src[0].id;
+                                    bool ok = true;
+                                    for (uint32_t m = uint32_t(k) + 1u; m < i && ok; ++m) {
+                                        inst_rw(inst[m], rd, wr, nrd, nwr);
+                                        for (uint8_t j = 0; j < nwr; ++j) if (wr[j] == orig) ok = false;
+                                    }
+                                    if (ok) { in.src[s] = {OK_REG, 1, orig, 0, 0}; p.op = OP_NOP; chg = true; }
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 if (chg) compact_bb(b);
-            }
-            // 1b. Sound 16-byte aligned LDS.128 / ds_load_b128 coalescing
-            auto& align16 = o_a16;
-            for (uint32_t v = 0; v < nvreg; ++v) align16[v] = 0;
-            for (uint32_t ri = 0; ri < rpo_n; ++ri) {
-                uint32_t b = rpo[ri];
-                for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
-                    const Inst& in = inst[i];
-                    if (in.pred_vid != 0xFFFFu || in.dst.kind != OK_REG || dcnt[in.dst.id] != 1u) continue;
-                    auto is_a16 = [&](const Opnd& o) -> bool {
-                        if (o.kind == OK_REG) return align16[o.id] != 0;
-                        if (o.kind == OK_IMM32) return (o.lo & 15u) == 0;
-                        if (o.kind == OK_SHARED) return ((shared[o.id].off + o.lo) & 15u) == 0;
-                        return false;
-                    };
-                    if (in.op == OP_MOV && is_a16(in.src[0])) align16[in.dst.id] = 1;
-                    else if (in.op == OP_SHL && in.src[1].kind == OK_IMM32 && in.src[1].lo >= 4u) align16[in.dst.id] = 1;
-                    else if (in.op == OP_MUL && in.sub == MUL_LO && in.src[1].kind == OK_IMM32 && (in.src[1].lo & 15u) == 0) align16[in.dst.id] = 1;
-                    else if ((in.op == OP_ADD || in.op == OP_SUB) && !is_f(in.ty) && is_a16(in.src[0]) && is_a16(in.src[1])) align16[in.dst.id] = 1;
-                }
-            }
-            for (uint32_t ri = 0; ri < rpo_n; ++ri) {
-                uint32_t b = rpo[ri];
-                bool coal = false;
-                for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
-                    Inst& in0 = inst[i];
-                    if (in0.op != OP_LD_SHARED || in0.sub != 1u || in0.pred_vid != 0xFFFFu || ty_bytes(in0.ty) != 4u) continue;
-                    if (in0.src[0].kind != OK_REG || !align16[in0.src[0].id] || (in0.src[0].lo & 15u) != 0) continue;
-                    if (in0.dst.kind != OK_REG || is_64(vty[in0.dst.id]) || dcnt[in0.dst.id] != 1u) continue;
-                    uint16_t base = in0.src[0].id; uint32_t boff = in0.src[0].lo;
-                    uint32_t idx[4] = {i, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
-                    for (uint32_t j = i + 1u; j < bb_end[b]; ++j) {
-                        const Inst& nj = inst[j];
-                        if (nj.op == OP_ST_SHARED || nj.op == OP_STSM || nj.op == OP_BAR || nj.op == OP_MEMBAR || nj.op == OP_ATOM_SHARED ||
-                            nj.op == OP_MBAR || nj.op == OP_TMA_LDG || nj.op == OP_TMA_STG) break;
-                        inst_rw(nj, rd, wr, nrd, nwr);
-                        bool bw = false; for (uint8_t k = 0; k < nwr; ++k) if (wr[k] == base) bw = true;
-                        if (bw) break;
-                        if (nj.op == OP_LD_SHARED && nj.sub == 1u && nj.pred_vid == 0xFFFFu && ty_bytes(nj.ty) == 4u &&
-                            nj.src[0].kind == OK_REG && nj.src[0].id == base && nj.dst.kind == OK_REG &&
-                            !is_64(vty[nj.dst.id]) && dcnt[nj.dst.id] == 1u) {
-                            uint32_t d = nj.src[0].lo - boff;
-                            if (d == 4u && idx[1] == 0xFFFFFFFFu) idx[1] = j;
-                            else if (d == 8u && idx[2] == 0xFFFFFFFFu) idx[2] = j;
-                            else if (d == 12u && idx[3] == 0xFFFFFFFFu) { idx[3] = j; break; }
-                        }
-                    }
-                    if (idx[1] == 0xFFFFFFFFu || idx[2] == 0xFFFFFFFFu || idx[3] == 0xFFFFFFFFu) continue;
-                    uint16_t dv[4] = {inst[idx[0]].dst.id, inst[idx[1]].dst.id, inst[idx[2]].dst.id, inst[idx[3]].dst.id};
-                    bool dup = false;
-                    for (int a = 0; a < 4; ++a) for (int c = a + 1; c < 4; ++c) if (dv[a] == dv[c]) dup = true;
-                    // Verify none of dv[1..3] are read/written before their original load (e.g. across loop wraparound)
-                    for (int k = 1; k < 4 && !dup; ++k)
-                        for (uint32_t m = i + 1u; m < idx[k] && !dup; ++m) {
-                            inst_rw(inst[m], rd, wr, nrd, nwr);
-                            for (uint8_t j = 0; j < nrd; ++j) if (rd[j] == dv[k]) dup = true;
-                            for (uint8_t j = 0; j < nwr; ++j) if (wr[j] == dv[k]) dup = true;
-                        }
-                    if (dup) continue;
-                    in0.sub = 4; in0.dst = {};
-                    for (int k = 0; k < 4; ++k) in0.vec[k] = dv[k];
-                    inst[idx[1]].op = OP_NOP; inst[idx[2]].op = OP_NOP; inst[idx[3]].op = OP_NOP;
-                    coal = true;
-                }
-                if (coal) compact_bb(b);
             }
         }
         // 1c. Intra-BB 32-bit copy propagation + liveness-based re-def splitting + dead OP_MOV cleanup
@@ -2247,6 +2268,82 @@ struct PtxIr {
                 }
             }
         }
+        // 1b. Sound 16-byte aligned LDS.128 / ds_load_b128 coalescing (post-split so reused dst vregs coalesce too)
+        {
+            uint16_t rd[10], wr[5]; uint8_t nrd, nwr;
+            auto& dcnt = def_cnt; auto& align16 = o_a16;
+            for (uint32_t v = 0; v < nvreg; ++v) { dcnt[v] = 0; align16[v] = 0; }
+            for (uint32_t ri = 0; ri < rpo_n; ++ri) {
+                uint32_t b = rpo[ri];
+                for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
+                    inst_rw(inst[i], rd, wr, nrd, nwr);
+                    for (uint8_t k = 0; k < nwr; ++k) dcnt[wr[k]]++;
+                }
+            }
+            for (uint32_t g = 0; g < nwg_grp; ++g)
+                for (uint32_t k = 0; k < wg_grp_cnt[g]; ++k) dcnt[wg_grp[g][k]] += 2u;
+            for (uint32_t ri = 0; ri < rpo_n; ++ri) {
+                uint32_t b = rpo[ri];
+                for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
+                    const Inst& in = inst[i];
+                    if (in.pred_vid != 0xFFFFu || in.dst.kind != OK_REG || dcnt[in.dst.id] != 1u) continue;
+                    auto is_a16 = [&](const Opnd& o) -> bool {
+                        if (o.kind == OK_REG) return align16[o.id] != 0;
+                        if (o.kind == OK_IMM32) return (o.lo & 15u) == 0;
+                        if (o.kind == OK_SHARED) return ((shared[o.id].off + o.lo) & 15u) == 0;
+                        return false;
+                    };
+                    if (in.op == OP_MOV && is_a16(in.src[0])) align16[in.dst.id] = 1;
+                    else if (in.op == OP_SHL && in.src[1].kind == OK_IMM32 && in.src[1].lo >= 4u) align16[in.dst.id] = 1;
+                    else if (in.op == OP_MUL && !is_f(in.ty) && in.sub == MUL_LO && in.src[1].kind == OK_IMM32 && (in.src[1].lo & 15u) == 0) align16[in.dst.id] = 1;
+                    else if ((in.op == OP_ADD || in.op == OP_SUB) && !is_f(in.ty) && is_a16(in.src[0]) && is_a16(in.src[1])) align16[in.dst.id] = 1;
+                }
+            }
+            for (uint32_t ri = 0; ri < rpo_n; ++ri) {
+                uint32_t b = rpo[ri];
+                bool coal = false;
+                for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
+                    Inst& in0 = inst[i];
+                    if (in0.op != OP_LD_SHARED || in0.sub != 1u || in0.pred_vid != 0xFFFFu || ty_bytes(in0.ty) != 4u) continue;
+                    if (in0.src[0].kind != OK_REG || !align16[in0.src[0].id] || (in0.src[0].lo & 15u) != 0) continue;
+                    if (in0.dst.kind != OK_REG || is_64(vty[in0.dst.id]) || dcnt[in0.dst.id] != 1u) continue;
+                    uint16_t base = in0.src[0].id; uint32_t boff = in0.src[0].lo;
+                    uint32_t idx[4] = {i, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+                    for (uint32_t j = i + 1u; j < bb_end[b]; ++j) {
+                        const Inst& nj = inst[j];
+                        if (nj.op == OP_ST_SHARED || nj.op == OP_STSM || nj.op == OP_BAR || nj.op == OP_MEMBAR || nj.op == OP_ATOM_SHARED ||
+                            nj.op == OP_MBAR || nj.op == OP_TMA_LDG || nj.op == OP_TMA_STG) break;
+                        inst_rw(nj, rd, wr, nrd, nwr);
+                        bool bw = false; for (uint8_t k = 0; k < nwr; ++k) if (wr[k] == base) bw = true;
+                        if (bw) break;
+                        if (nj.op == OP_LD_SHARED && nj.sub == 1u && nj.pred_vid == 0xFFFFu && ty_bytes(nj.ty) == 4u &&
+                            nj.src[0].kind == OK_REG && nj.src[0].id == base && nj.dst.kind == OK_REG &&
+                            !is_64(vty[nj.dst.id]) && dcnt[nj.dst.id] == 1u) {
+                            uint32_t d = nj.src[0].lo - boff;
+                            if (d == 4u && idx[1] == 0xFFFFFFFFu) idx[1] = j;
+                            else if (d == 8u && idx[2] == 0xFFFFFFFFu) idx[2] = j;
+                            else if (d == 12u && idx[3] == 0xFFFFFFFFu) { idx[3] = j; break; }
+                        }
+                    }
+                    if (idx[1] == 0xFFFFFFFFu || idx[2] == 0xFFFFFFFFu || idx[3] == 0xFFFFFFFFu) continue;
+                    uint16_t dv[4] = {inst[idx[0]].dst.id, inst[idx[1]].dst.id, inst[idx[2]].dst.id, inst[idx[3]].dst.id};
+                    bool dup = false;
+                    for (int a = 0; a < 4; ++a) for (int c = a + 1; c < 4; ++c) if (dv[a] == dv[c]) dup = true;
+                    for (int k = 1; k < 4 && !dup; ++k)
+                        for (uint32_t m = i + 1u; m < idx[k] && !dup; ++m) {
+                            inst_rw(inst[m], rd, wr, nrd, nwr);
+                            for (uint8_t j = 0; j < nrd; ++j) if (rd[j] == dv[k]) dup = true;
+                            for (uint8_t j = 0; j < nwr; ++j) if (wr[j] == dv[k]) dup = true;
+                        }
+                    if (dup) continue;
+                    in0.sub = 4; in0.dst = {};
+                    for (int k = 0; k < 4; ++k) in0.vec[k] = dv[k];
+                    inst[idx[1]].op = OP_NOP; inst[idx[2]].op = OP_NOP; inst[idx[3]].op = OP_NOP;
+                    coal = true;
+                }
+                if (coal) compact_bb(b);
+            }
+        }
         // 1d. Pure-ALU / strided-global counted loop unrolling (with 1x remainder)
         opt_unroll_alu_loops(4u);
         // 2. Local basic-block list scheduler (WGMMA stays in-region for counter/setp hiding)
@@ -2324,36 +2421,51 @@ struct PtxIr {
         // live_in/live_out are dead now -> reuse union storage for linear scan
         auto& q_lead = a_qlead; auto& q_idx = a_qidx; auto& q_mem = a_qmem;
         auto& peer = a_peer; auto& peer2 = a_peer2; auto& coal = a_coal; auto& ord = a_ord; auto& reg_end = a_rend;
-        uint32_t nquad = 0; uint64_t q_stsm = 0;
+        uint32_t nquad = 0; uint64_t q_stsm = 0; uint8_t q_w[64]; uint16_t q_s[64], q_e[64];
         for (uint32_t v = 0; v < nvreg; ++v) { q_lead[v] = q_idx[v] = peer[v] = peer2[v] = coal[v] = 0xFFFFu; }
+        for (uint32_t pass = 0; pass < 2u; ++pass) {
+            uint32_t tw = (pass == 0u) ? 4u : 2u;
+            if (tw == 2u && !use_cb_params) break;
+            for (uint32_t ri = 0; ri < rpo_n; ++ri) {
+                uint32_t b = rpo[ri];
+                for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i) {
+                    const Inst& in = inst[i];
+                    bool ok_op = (tw == 4u)
+                        ? (in.op == OP_LD_SHARED || in.op == OP_LD_GLOBAL || in.op == OP_ST_GLOBAL || (use_cb_params && in.op == OP_ST_SHARED) || in.op == OP_STSM)
+                        : (in.op == OP_LD_GLOBAL || in.op == OP_ST_GLOBAL || in.op == OP_ST_SHARED);
+                    if (ok_op && in.sub == tw && ty_bytes(in.ty) == 4u) {
+                        uint16_t ld = in.vec[0];
+                        if (nquad < 64u && ld < nvreg && q_idx[ld] == 0xFFFFu) {
+                            bool ok = true;
+                            for (uint32_t k = 0; k < tw && ok; ++k) {
+                                uint16_t vv = in.vec[k];
+                                if (vv >= nvreg || is_64(vty[vv]) || vty[vv] == T_PRED || param_cb[vv] || param_sg[vv] || q_lead[vv] != 0xFFFFu || iv_s[vv] == 0xFFFFu || in_wg(vv)) ok = false;
+                                for (uint32_t m = 0; m < k; ++m) if (in.vec[m] == vv) ok = false;
+                            }
+                            if (ok) {
+                                q_idx[ld] = uint16_t(nquad); q_w[nquad] = uint8_t(tw);
+                                uint16_t qs = 0xFFFFu, qe = 0;
+                                for (uint32_t k = 0; k < tw; ++k) {
+                                    uint16_t vv = in.vec[k]; q_lead[vv] = ld; q_mem[nquad][k] = vv;
+                                    if (iv_s[vv] < qs) qs = iv_s[vv];
+                                    if (iv_e[vv] > qe) qe = iv_e[vv];
+                                }
+                                q_s[nquad] = qs; q_e[nquad] = qe;
+                                if (in.op == OP_STSM) q_stsm |= (1ull << nquad);
+                                nquad++;
+                            }
+                        } else if (in.op == OP_STSM && ld < nvreg && q_idx[ld] != 0xFFFFu) {
+                            q_stsm |= (1ull << q_idx[ld]);
+                        }
+                    }
+                }
+            }
+        }
         lin = 0;
         for (uint32_t ri = 0; ri < rpo_n; ++ri) {
             uint32_t b = rpo[ri];
             for (uint32_t i = bb_start[b]; i < bb_end[b]; ++i, ++lin) {
                 const Inst& in = inst[i];
-                if ((in.op == OP_LD_SHARED || in.op == OP_LD_GLOBAL || in.op == OP_ST_GLOBAL || in.op == OP_STSM) && in.sub == 4u && ty_bytes(in.ty) == 4u) {
-                    uint16_t ld = in.vec[0];
-                    if (nquad < 64u && ld < nvreg && q_idx[ld] == 0xFFFFu) {
-                        bool ok = true;
-                        for (uint32_t k = 0; k < 4u && ok; ++k) {
-                            uint16_t vv = in.vec[k];
-                            if (vv >= nvreg || is_64(vty[vv]) || vty[vv] == T_PRED || param_cb[vv] || param_sg[vv] || q_lead[vv] != 0xFFFFu || iv_s[vv] == 0xFFFFu || in_wg(vv)) ok = false;
-                            for (uint32_t m = 0; m < k; ++m) if (in.vec[m] == vv) ok = false;
-                        }
-                        if (ok) {
-                            q_idx[ld] = uint16_t(nquad);
-                            for (uint32_t k = 0; k < 4u; ++k) {
-                                uint16_t vv = in.vec[k]; q_lead[vv] = ld; q_mem[nquad][k] = vv;
-                                if (iv_s[vv] < iv_s[ld]) iv_s[ld] = iv_s[vv];
-                                if (iv_e[vv] > iv_e[ld]) iv_e[ld] = iv_e[vv];
-                            }
-                            if (in.op == OP_STSM) q_stsm |= (1ull << nquad);
-                            nquad++;
-                        }
-                    } else if (in.op == OP_STSM && ld < nvreg && q_idx[ld] != 0xFFFFu) {
-                        q_stsm |= (1ull << q_idx[ld]);
-                    }
-                }
                 if (!use_cb_params && (in.op == OP_FMA || in.op == OP_MAD) && is_f(in.ty) && !is_64(in.ty) &&
                     in.dst.kind == OK_REG && in.src[2].kind == OK_REG && !in.src[2].neg &&
                     in.dst.id != in.src[2].id && iv_s[in.dst.id] == lin && iv_e[in.src[2].id] == lin &&
@@ -2439,62 +2551,81 @@ struct PtxIr {
         }
         auto sort_by_iv_s = [&](uint16_t* arr, uint32_t n, bool is_q) {
             for (uint32_t i = 1; i < n; ++i) {
-                uint16_t key = arr[i], ks = iv_s[is_q ? q_mem[key][0] : key];
+                uint16_t key = arr[i], ks = is_q ? q_s[key] : iv_s[key];
                 int32_t j = int32_t(i) - 1;
-                while (j >= 0 && iv_s[is_q ? q_mem[arr[j]][0] : arr[j]] > ks) { arr[j + 1] = arr[j]; j--; }
+                while (j >= 0 && (is_q ? q_s[arr[j]] : iv_s[arr[j]]) > ks) { arr[j + 1] = arr[j]; j--; }
                 arr[j + 1] = key;
             }
         };
         for (uint32_t q = 0; q < nquad; ++q) qord[q] = uint16_t(q);
         sort_by_iv_s(qord, nquad, true);
-        for (uint32_t i = 0; i < nquad; ++i) {
-            uint16_t qi = qord[i], ld = q_mem[qi][0];
-            uint32_t qmin = (stsm_hi && has_reg_reconfig && ((q_stsm >> qi) & 1ull) && base_reg < 40u) ? 40u : base_reg;
-            if (!alloc_blk(iv_s[ld], iv_e[ld], 4u, 4u, qmin, q_mem[qi]) &&
-                !(qmin > base_reg && alloc_blk(iv_s[ld], iv_e[ld], 4u, 4u, base_reg, q_mem[qi]))) return false;
-        }
-
-        // 2) Linear scan over scalar (w=1) and 64-bit pair (w=2) intervals, backfilling around blocks
-        uint16_t nord = 0;
-        for (uint32_t v = 0; v < nvreg; ++v)
-            if (iv_s[v] != 0xFFFFu && !preg[v] && !param_sg[v] && !(use_cb_params && param_cb[v]) &&
-                !bs_get(fused_p, v) && q_lead[v] == 0xFFFFu) ord[nord++] = uint16_t(v);
-        sort_by_iv_s(ord, nord, false);
-
-        for (uint32_t r = 0; r < 256u; ++r) reg_end[r] = 0;
-        for (uint32_t i = 0; i < nord; ++i) {
-            uint16_t v = ord[i], s = iv_s[v], e = iv_e[v];
-            uint32_t w = is_64(vty[v]) ? 2u : 1u, r0 = (base_reg + w - 1u) & ~(w - 1u);
-            uint32_t avoid_b4 = 0u, want_par = 2u, chosen = 0xFFFFu;
-            if (w == 1u) {
-                uint32_t p1 = (peer[v] != 0xFFFFu && preg[peer[v]] >= base_reg) ? preg[peer[v]] : 0xFFFFu;
-                uint32_t p2 = (peer2[v] != 0xFFFFu && preg[peer2[v]] >= base_reg) ? preg[peer2[v]] : 0xFFFFu;
-                if (p1 != 0xFFFFu) avoid_b4 |= (1u << (p1 & 3u));
-                if (p2 != 0xFFFFu) avoid_b4 |= (1u << (p2 & 3u));
-                if (p1 != 0xFFFFu && (p2 == 0xFFFFu || ((p1 ^ p2) & 1u) == 0u)) want_par = (p1 ^ 1u) & 1u;
-                else if (p1 == 0xFFFFu && p2 != 0xFFFFu) want_par = (p2 ^ 1u) & 1u;
-                if (coal[v] != 0xFFFFu) {
-                    uint16_t cv = coal[v]; uint32_t cr = preg[cv];
-                    if (cr >= base_reg && cr < max_phys && !param_sg[cv] && q_lead[cv] == 0xFFFFu &&
-                        reg_end[cr] == uint16_t(s + 1u) && !blk_hit(cr, 1u, s, e)) chosen = cr;
+        uint32_t nblk_wg = nblk, max_reg_wg = max_reg;
+        for (int attempt = 0; attempt < (nquad ? 2 : 1); ++attempt) {
+            if (attempt == 1) {
+                nblk = nblk_wg; max_reg = max_reg_wg;
+                for (uint32_t v = 0; v < nvreg; ++v) {
+                    if (!in_wg(uint16_t(v)) && preg[v] >= base_reg) { preg[v] = 0; preg_hi[v] = 0; }
+                    q_lead[v] = 0xFFFFu;
+                }
+            } else {
+                for (uint32_t pass = 0; pass < 2u; ++pass) {
+                    uint32_t tw = (pass == 0u) ? 4u : 2u;
+                    for (uint32_t i = 0; i < nquad; ++i) {
+                        uint16_t qi = qord[i];
+                        if (q_w[qi] != tw) continue;
+                        uint32_t qmin = (stsm_hi && has_reg_reconfig && ((q_stsm >> qi) & 1ull) && base_reg < 40u) ? 40u : base_reg;
+                        if (!alloc_blk(q_s[qi], q_e[qi], tw, tw, qmin, q_mem[qi]) &&
+                            !(qmin > base_reg && alloc_blk(q_s[qi], q_e[qi], tw, tw, base_reg, q_mem[qi]))) {
+                            for (uint32_t k = 0; k < tw; ++k) q_lead[q_mem[qi][k]] = 0xFFFFu;
+                        }
+                    }
                 }
             }
-            for (uint32_t pass = 0; pass < (avoid_b4 ? 2u : 1u) && chosen == 0xFFFFu; ++pass) {
-                uint32_t rlim = (pass == 0u && avoid_b4 && max_reg > r0) ? max_reg : max_phys;
-                for (uint32_t r = r0; r + w <= rlim; r += w) {
-                    if (pass == 0u && ((want_par < 2u && (r & 1u) != want_par) || (avoid_b4 & (1u << (r & 3u))))) continue;
-                    bool ok = !blk_hit(r, w, s, e);
-                    for (uint32_t k = 0; k < w && ok; ++k) if (reg_end[r + k] > s) ok = false;
-                    if (ok) { chosen = r; break; }
+
+            // 2) Linear scan over scalar (w=1) and 64-bit pair (w=2) intervals, backfilling around blocks
+            uint16_t nord = 0;
+            for (uint32_t v = 0; v < nvreg; ++v)
+                if (iv_s[v] != 0xFFFFu && !preg[v] && !param_sg[v] && !(use_cb_params && param_cb[v]) &&
+                    !bs_get(fused_p, v) && q_lead[v] == 0xFFFFu) ord[nord++] = uint16_t(v);
+            sort_by_iv_s(ord, nord, false);
+
+            bool ok_scan = true;
+            for (uint32_t r = 0; r < 256u; ++r) reg_end[r] = 0;
+            for (uint32_t i = 0; i < nord; ++i) {
+                uint16_t v = ord[i], s = iv_s[v], e = iv_e[v];
+                uint32_t w = is_64(vty[v]) ? 2u : 1u, r0 = (base_reg + w - 1u) & ~(w - 1u);
+                uint32_t avoid_b4 = 0u, want_par = 2u, chosen = 0xFFFFu;
+                if (w == 1u) {
+                    uint32_t p1 = (peer[v] != 0xFFFFu && preg[peer[v]] >= base_reg) ? preg[peer[v]] : 0xFFFFu;
+                    uint32_t p2 = (peer2[v] != 0xFFFFu && preg[peer2[v]] >= base_reg) ? preg[peer2[v]] : 0xFFFFu;
+                    if (p1 != 0xFFFFu) avoid_b4 |= (1u << (p1 & 3u));
+                    if (p2 != 0xFFFFu) avoid_b4 |= (1u << (p2 & 3u));
+                    if (p1 != 0xFFFFu && (p2 == 0xFFFFu || ((p1 ^ p2) & 1u) == 0u)) want_par = (p1 ^ 1u) & 1u;
+                    else if (p1 == 0xFFFFu && p2 != 0xFFFFu) want_par = (p2 ^ 1u) & 1u;
+                    if (coal[v] != 0xFFFFu) {
+                        uint16_t cv = coal[v]; uint32_t cr = preg[cv];
+                        if (cr >= base_reg && cr < max_phys && !param_sg[cv] && q_lead[cv] == 0xFFFFu &&
+                            reg_end[cr] == uint16_t(s + 1u) && !blk_hit(cr, 1u, s, e)) chosen = cr;
+                    }
                 }
+                for (uint32_t pass = 0; pass < (avoid_b4 ? 2u : 1u) && chosen == 0xFFFFu; ++pass) {
+                    uint32_t rlim = (pass == 0u && avoid_b4 && max_reg > r0) ? max_reg : max_phys;
+                    for (uint32_t r = r0; r + w <= rlim; r += w) {
+                        if (pass == 0u && ((want_par < 2u && (r & 1u) != want_par) || (avoid_b4 & (1u << (r & 3u))))) continue;
+                        bool ok = !blk_hit(r, w, s, e);
+                        for (uint32_t k = 0; k < w && ok; ++k) if (reg_end[r + k] > s) ok = false;
+                        if (ok) { chosen = r; break; }
+                    }
+                }
+                if (chosen == 0xFFFFu) { ok_scan = false; break; }
+                preg[v] = uint8_t(chosen);
+                if (w == 2u) preg_hi[v] = uint8_t(chosen + 1u);
+                for (uint32_t k = 0; k < w; ++k) reg_end[chosen + k] = uint16_t(e + 1u);
+                if (chosen + w > max_reg) max_reg = chosen + w;
             }
-            if (chosen == 0xFFFFu) return false;
-            preg[v] = uint8_t(chosen);
-            if (w == 2u) preg_hi[v] = uint8_t(chosen + 1u);
-            for (uint32_t k = 0; k < w; ++k) reg_end[chosen + k] = uint16_t(e + 1u);
-            if (chosen + w > max_reg) max_reg = chosen + w;
+            if (ok_scan) return true;
         }
-        return true;
+        return false;
     }
 
     HD bool is_simple_loop_at(uint32_t h, uint32_t& out_l, uint32_t& out_m) const {

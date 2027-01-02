@@ -237,11 +237,13 @@ struct SassEmitter {
             if (a < 255u && a == pa && pd != a) buf[last_ffma * 2u + 1u] |= (1ull << 58);
             if (mode == 0 && pop == 0x7223u && b < 255u && b == pb && pd != b) buf[last_ffma * 2u + 1u] |= (1ull << 59);
         }
-        uint32_t idx = len, bv = (mode == 0) ? b : ((mode == 1 ? b : c) >> 2) << 8, cv = (mode == 2) ? b : c;
-        uint64_t op = (mode == 0) ? 0x7223ull : (mode == 1 ? 0x7A23ull : 0x7623ull);
-        uint64_t hi = (mode == 0 ? ((na ? 0x100ull : 0ull) | (nc ? 0x800ull : 0ull)) : 0ull) | cv;
+        uint32_t idx = len;
+        uint32_t bv = (mode == 0 || mode == 3) ? b : ((mode == 1 ? b : c) >> 2) << 8;
+        uint32_t cv = (mode == 2) ? b : c;
+        uint64_t op = (mode == 0) ? 0x7223ull : (mode == 1 ? 0x7A23ull : (mode == 2 ? 0x7623ull : 0x7823ull));
+        uint64_t hi = (((mode == 0 || mode == 3) ? ((na ? 0x100ull : 0ull) | (nc ? 0x800ull : 0ull)) : 0ull)) | cv;
         alu(op, hi, d, a, bv, cv, mode != 0, 5, 0, 0, 1, 1);
-        if (cur_guard == 7u && !na && !nc) last_ffma = idx;
+        if (cur_guard == 7u && !na && !nc && mode == 0) last_ffma = idx;
     }
     HD_FAST void s_mufu(uint32_t d, uint32_t s, uint32_t sub) { vop((uint64_t(s) << 32) | (uint64_t(d) << 16) | 0x7308ull, uint64_t(sub) << 10, d, 1, s, 255, 255, 255, 2u); }
     HD_FAST void s_i2f(uint32_t d, uint32_t s, bool sgn) {
@@ -486,17 +488,21 @@ struct SassEmitter {
             uint32_t ppr = pinned_pr(in.pred_vid);
             if (PtxIr::sass_can_native_pred(in) && !(in.op == OP_BAR && cur_div)) {
                 uint32_t pr = ppr;
-                if (!pr) {
-                    if (p1_vid == in.pred_vid) { pr = 1u; p_lru = 1u; }
-                    else if (p2_vid == in.pred_vid) { pr = 2u; p_lru = 0u; }
-                    else {
-                        pr = p_lru ? 2u : 1u;
-                        s_setp(5, ir.preg[in.pred_vid], 255, pr);
-                        if (pr == 1u) { p1_vid = in.pred_vid; p_lru = 1u; }
-                        else          { p2_vid = in.pred_vid; p_lru = 0u; }
+                if (!pr && in.pred_vid == prev_p) {
+                    cur_guard = (in.pred_inv ? 8u : 0u);
+                } else {
+                    if (!pr) {
+                        if (p1_vid == in.pred_vid) { pr = 1u; p_lru = 1u; }
+                        else if (p2_vid == in.pred_vid) { pr = 2u; p_lru = 0u; }
+                        else {
+                            pr = p_lru ? 2u : 1u;
+                            s_setp(5, ir.preg[in.pred_vid], 255, pr);
+                            if (pr == 1u) { p1_vid = in.pred_vid; p_lru = 1u; }
+                            else          { p2_vid = in.pred_vid; p_lru = 0u; }
+                        }
                     }
+                    cur_guard = (in.pred_inv ? 8u : 0u) | pr;
                 }
-                cur_guard = (in.pred_inv ? 8u : 0u) | pr;
             } else {
                 if (!ppr && in.pred_vid != prev_p) s_setp(5, ir.preg[in.pred_vid], 255, 0);
                 j_skip = s_bra((in.pred_inv ? 0u : 8u) | ppr);
@@ -734,11 +740,20 @@ struct SassEmitter {
             case OP_MAD: case OP_FMA: {
                 if (flt) {
                     if (b64) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
+                    bool na = (in.src[0].neg != in.src[1].neg), nc = (in.src[2].neg != 0);
                     uint32_t cb1 = cb_off(ir, in.src[1]), cb0 = cb_off(ir, in.src[0]), cb2 = cb_off(ir, in.src[2]);
-                    if (cb1) { uint32_t a = load_op(ir, in.src[0], 0), c = load_op(ir, in.src[2], 2); s_ffma(d, a, cb1, c, 1); }
-                    else if (cb0) { uint32_t b = load_op(ir, in.src[1], 1), c = load_op(ir, in.src[2], 2); s_ffma(d, b, cb0, c, 1); }
-                    else if (cb2) { uint32_t a = load_op(ir, in.src[0], 0), b = load_op(ir, in.src[1], 1); s_ffma(d, a, b, cb2, 2); }
-                    else { uint32_t a = load_op(ir, in.src[0], 0), b = load_op(ir, in.src[1], 1), c = load_op(ir, in.src[2], 2); s_ffma(d, a, b, c); }
+                    if (!na && !nc && cb1) { uint32_t a = load_op(ir, in.src[0], 0), c = load_op(ir, in.src[2], 2); s_ffma(d, a, cb1, c, 1); }
+                    else if (!na && !nc && cb0) { uint32_t b = load_op(ir, in.src[1], 1), c = load_op(ir, in.src[2], 2); s_ffma(d, b, cb0, c, 1); }
+                    else if (!na && !nc && cb2) { uint32_t a = load_op(ir, in.src[0], 0), b = load_op(ir, in.src[1], 1); s_ffma(d, a, b, cb2, 2); }
+                    else if (in.src[1].kind == OK_IMM32 && !in.src[1].neg && !in.src[0].neg && !in.src[2].neg) {
+                        uint32_t a = load_op(ir, in.src[0], 0), c = load_op(ir, in.src[2], 2);
+                        s_ffma(d, a, in.src[1].lo, c, 3);
+                    } else {
+                        Opnd o0 = in.src[0], o1 = in.src[1], o2 = in.src[2];
+                        o0.neg = o1.neg = o2.neg = 0;
+                        uint32_t a = load_op(ir, o0, 0), b = load_op(ir, o1, 1), c = load_op(ir, o2, 2);
+                        s_ffma(d, a, b, c, 0, na, nc);
+                    }
                 } else if (in.sub == MUL_WIDE) {
                     uint32_t cb2 = cb_off(ir, in.src[2]);
                     if (cb2) {
@@ -1011,24 +1026,30 @@ struct SassEmitter {
                     ensure_warpsync(cur_div, j_skip);
                     if (in.flags & 1u) s_release_cluster();
                     ins(0x79C7ull, 0x08000000ull, nullptr, 0, 0, 255, 0, 4, 0, false, false, true, false);
+                    pred_vid = 0xFFFFu;
                     if (j_skip == 0xFFFFFFFFu) cur_div = false;
                 } else if (in.sub == 3u) {
                     if (!is_sm90()) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
                     ensure_warpsync(cur_div, j_skip);
                     ins(0x7DC7ull, 0x08000000ull, nullptr, 0, 0, 255, 0, 4, 0, false, false, true, false);
                     ins(0x00000000FF00798Full, 0x02000000ull, nullptr, 0, 0, 255, 0, 4, 0, false, false, false, false);
-                    reset_sched();
+                    reset_sched(); pred_vid = 0xFFFFu;
                     if (j_skip == 0xFFFFFFFFu) cur_div = false;
                 } else if (in.nsrc == 0 || (in.nsrc == 1 && in.src[0].lo == 0u && in.sub == 0u)) {
                     ensure_warpsync(cur_div, j_skip);
+                    uint32_t bst = 6u;
                     if (bar_vscnt) {
                         uint32_t bi = ins(0x7B1Dull, is_sm75() ? 0ull : 0x10000ull, nullptr, 0, false, 255, 0, 1, false, false, false, true, true);
-                        patch_ctrl(bi, 6u, 7u, 7u, 0u, false); // BAR.SYNC.DEFER_BLOCKING requires stall>=6 before subsequent LSU/STSM
+                        if (pred_vid != 0xFFFFu && p_ready[0] && uint32_t(p_ready[0]) + 8u > cyc + bst) bst = uint32_t(p_ready[0]) + 8u - cyc;
+                        if (bst > 15u) bst = 15u;
+                        patch_ctrl(bi, bst, 7u, 7u, 0u, false); // BAR.SYNC.DEFER_BLOCKING requires stall>=6 + any pending P0 guard spacing
                     } else {
                         uint32_t wm = uint32_t(rbar_live | (wbar_live & lds_wb_mask));
                         clear_wb(uint8_t(wm & 0x0Fu)); clear_rb(uint8_t(wm & 0x30u));
                         uint32_t bi = ins(0x7B1Dull, is_sm75() ? 0ull : 0x10000ull, nullptr, 0, false, 255, 0, 1, false, false, false, false, true);
-                        patch_ctrl(bi, 8u, 7u, 7u, wm, false);
+                        if (pred_vid != 0xFFFFu && p_ready[0] && uint32_t(p_ready[0]) + 8u > cyc + bst) bst = uint32_t(p_ready[0]) + 8u - cyc;
+                        if (bst > 15u) bst = 15u;
+                        patch_ctrl(bi, bst, 7u, 7u, wm, bst == 6u);
                     }
                     reset_sched();
                     if (j_skip == 0xFFFFFFFFu) cur_div = false;
