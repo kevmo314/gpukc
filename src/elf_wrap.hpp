@@ -36,6 +36,9 @@ struct Buf {
     void mp_kv_str(const char* k, const char* v) { mp_str(k); mp_str(v); }
     void mp_kv_u32(const char* k, uint32_t v)    { mp_str(k); mp_u32(v); }
     void mp_kv_bool(const char* k, bool v)       { mp_str(k); u8(v ? 0xC3 : 0xC2); }
+    void ei(uint8_t fmt, uint8_t attr, uint16_t val) { u8(fmt); u8(attr); u16(val); }
+    void ei_u32(uint8_t attr, uint32_t v)            { ei(4, attr, 4); u32(v); }
+    void ei_sym_u32(uint8_t attr, uint32_t s, uint32_t v) { ei(4, attr, 8); u32(s); u32(v); }
 };
 
 static inline void put_shdr(Buf& b, uint32_t name, uint32_t type, uint64_t flags, uint64_t addr,
@@ -321,45 +324,27 @@ static inline std::vector<uint8_t> build_cubin(GpukcTargetKind target, const uin
 
     // .nv.info: EIATTR_REGCOUNT, EIATTR_FRAME_SIZE, EIATTR_MIN_STACK_SIZE
     Buf nvinfo;
-    nvinfo.u8(4); nvinfo.u8(0x2F); nvinfo.u16(8); nvinfo.u32(fn_sym); nvinfo.u32(regs);
-    nvinfo.u8(4); nvinfo.u8(0x11); nvinfo.u16(8); nvinfo.u32(fn_sym); nvinfo.u32(0);
-    nvinfo.u8(4); nvinfo.u8(0x12); nvinfo.u16(8); nvinfo.u32(fn_sym); nvinfo.u32(0);
+    nvinfo.ei_sym_u32(0x2F, fn_sym, regs);
+    nvinfo.ei_sym_u32(0x11, fn_sym, 0);
+    nvinfo.ei_sym_u32(0x12, fn_sym, 0);
 
     // .nv.info.<ename>
     Buf kinfo;
-    // EIATTR_CUDA_API_VERSION = 12.0 (0x78)
-    kinfo.u8(4); kinfo.u8(0x37); kinfo.u16(4); kinfo.u32(0x78);
-    // EIATTR_PARAM_CBANK: sym=2 (.nv.constant0), offset=pbase, size=pbytes
-    kinfo.u8(4); kinfo.u8(0x0A); kinfo.u16(8); kinfo.u32(2); kinfo.u16(uint16_t(pbase)); kinfo.u16(uint16_t(pbytes));
-    // EIATTR_CBANK_PARAM_SIZE
-    kinfo.u8(3); kinfo.u8(0x19); kinfo.u16(uint16_t(pbytes));
-    // EIATTR_KPARAM_INFO for each param (reverse ordinal matches ptxas)
+    kinfo.ei_u32(0x37, 0x78); // EIATTR_CUDA_API_VERSION = 12.0
+    kinfo.ei(4, 0x0A, 8); kinfo.u32(2); kinfo.u16(uint16_t(pbase)); kinfo.u16(uint16_t(pbytes)); // EIATTR_PARAM_CBANK
+    kinfo.ei(3, 0x19, uint16_t(pbytes)); // EIATTR_CBANK_PARAM_SIZE
     for (int i = int(np) - 1; i >= 0; --i) {
-        kinfo.u8(4); kinfo.u8(0x17); kinfo.u16(12);
-        kinfo.u32(0); kinfo.u16(uint16_t(i)); kinfo.u16(res->params[i].offset);
-        uint32_t sz_flags = ((uint32_t(res->params[i].size) & 0x3FFFu) << 18) | (0x1Fu << 12);
-        kinfo.u32(sz_flags);
+        kinfo.ei(4, 0x17, 12); kinfo.u32(0); kinfo.u16(uint16_t(i)); kinfo.u16(res->params[i].offset);
+        kinfo.u32(((uint32_t(res->params[i].size) & 0x3FFFu) << 18) | (0x1Fu << 12));
     }
-    // EIATTR_MAXREG_COUNT
-    kinfo.u8(3); kinfo.u8(0x1B); kinfo.u16(uint16_t(maxreg_attr));
-    if (has_rrc) {
-        kinfo.u8(3); kinfo.u8(0x5F); kinfo.u16(0x0101u); // EIATTR_MERCURY_ISA_VERSION
-        kinfo.u8(1); kinfo.u8(0x54); kinfo.u16(0); // EIATTR_REG_RECONFIG
-    }
-    if (nt_x) {
-        kinfo.u8(4); kinfo.u8(0x05); kinfo.u16(12); // EIATTR_MAX_THREADS
-        kinfo.u32(nt_x); kinfo.u32(nt_y); kinfo.u32(nt_z);
-    }
-    if (has_tma) {
-        uint16_t mb = (res && res->mbar_count) ? res->mbar_count : 1u;
-        kinfo.u8(3); kinfo.u8(0x38); kinfo.u16(mb); // EIATTR_NUM_MBARRIERS
-    }
-    if (nbar) { kinfo.u8(2); kinfo.u8(0x4C); kinfo.u8(uint8_t(nbar)); kinfo.u8(0); }
-    // EIATTR_EXIT_INSTR_OFFSETS
-    kinfo.u8(4); kinfo.u8(0x1C); kinfo.u16(uint16_t(exits.size() * 4u));
-    for (uint32_t e : exits) kinfo.u32(e);
-    // EIATTR_CRS_STACK_SIZE
-    kinfo.u8(4); kinfo.u8(0x1E); kinfo.u16(4); kinfo.u32(0);
+    kinfo.ei(3, 0x1B, uint16_t(maxreg_attr)); // EIATTR_MAXREG_COUNT
+    if (has_rrc) { kinfo.ei(3, 0x5F, 0x0101u); kinfo.ei(1, 0x54, 0); } // MERCURY_ISA_VERSION + REG_RECONFIG
+    if (nt_x)    { kinfo.ei(4, 0x05, 12); kinfo.u32(nt_x); kinfo.u32(nt_y); kinfo.u32(nt_z); } // MAX_THREADS
+    if (has_tma) kinfo.ei(3, 0x38, (res && res->mbar_count) ? res->mbar_count : 1u); // NUM_MBARRIERS
+    if (nbar)    kinfo.ei(2, 0x4C, uint16_t(nbar & 0xFFu)); // NUM_BARRIERS
+    kinfo.ei(4, 0x1C, uint16_t(exits.size() * 4u));
+    for (uint32_t e : exits) kinfo.u32(e); // EXIT_INSTR_OFFSETS
+    kinfo.ei_u32(0x1E, 0); // CRS_STACK_SIZE
 
     Buf elf;
     elf.zpad(64);

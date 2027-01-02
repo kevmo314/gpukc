@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-GPU-accelerated bulk PTX-to-native-ISA kernel compiler (~5,800 LOC, Apache-2.0, zero external host dependencies). Compiles thousands of NVIDIA PTX compute kernels (or SIMT-coherent `tune_flags` parameter sweeps) in parallel on AMD (ROCm HIP) or NVIDIA (CUDA) GPUs directly to **native binary hardware machine code** — **NVIDIA Turing/Ampere/Ada/Hopper SASS (`sm_75`/`sm_80`/`sm_86`/`sm_89`/`sm_90`)** with dynamic `.cubin` ELF wrappers (zero `ptxas`, zero driver JIT), or **AMD RDNA2/3/4 (`gfx1030`/`gfx1100`/`gfx1200`)** with dynamic `.hsaco` ELF wrappers — running unmodified NVIDIA PTX kernels natively on both NVIDIA and AMD GPUs.
+GPU-accelerated bulk PTX-to-native-ISA kernel compiler (~6,400 LOC, Apache-2.0, zero external host dependencies). Compiles thousands of NVIDIA PTX compute kernels (or SIMT-coherent `tune_flags` parameter sweeps) in parallel on AMD (ROCm HIP) or NVIDIA (CUDA) GPUs directly to **native binary hardware machine code** — **NVIDIA Turing/Ampere/Ada/Hopper SASS (`sm_75`/`sm_80`/`sm_86`/`sm_89`/`sm_90`)** with dynamic `.cubin` ELF wrappers (zero `ptxas`, zero driver JIT), or **AMD RDNA2/3/4 (`gfx1030`/`gfx1100`/`gfx1200`)** with dynamic `.hsaco` ELF wrappers — running unmodified NVIDIA PTX kernels natively on both NVIDIA and AMD GPUs.
 
 ![End-to-End Benchmark](docs/benchmark.svg)
 

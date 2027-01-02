@@ -36,18 +36,11 @@ typedef enum {
 //   [3:2]   inflight load throttle level (0..3)
 //   [6:4]   unroll factor override (0=def, 1=1x, 2=2x, 3=4x, 4=8x)
 //   [8:7]   SASS yield threshold (0..3); bit 8: RDNA delay-pack off
-//   [10:9]  reg policy (0=def, 1=no-bank/pingpong, 2=no-coal/full-ren, 3=force-coal)
-//   [11]    flip terminator-predicate pinning
 //   [12]    disable VOPD (RDNA) / reuse bits (SASS)
 //   [14:13] SASS HGMMA non-commit stall (0=1, 1=4, 2=2, 3=6)
-//   [16:15],[27] SASS sm_90 LDG cache hint (0=def,1=LTC256B,2=EF+256B,3=NA+256B,4=LTC128B,5=EF+128B,6=NA,7=EL+256B)
-//   [18:17] SASS write-barrier policy (0=rr, 1=pair, 2=stick, 3=solo0+rr)
-//   [20:19] SASS LDG/STS initial stall (0=2/2, 1=3/2, 2=4/4, 3=2/4)
-//   [22:21] SASS WGMMA sched boost (0=10, 1=25, 2=22, 3=0)
-//   [23]    SASS disable HGMMA accumulator alternation
+//   [16:15] SASS sm_90 LDG cache hint (0=def, 1=LTC256B, 2=EF+256B, 3=NA+256B)
+//   [18:17] SASS write-barrier policy (0=rr, 2=stick)
 //   [24]    SASS split LDG/STS read barriers
-//   [25]    SASS disable 64-bit IADD3 carry-predicate batching
-//   [26]    SASS enable 32-bit loop-local re-def splitting
 //   [28]    SASS yield hint on LDG/STS/HGMMA
 typedef struct { uint32_t input_offset, input_size, tune_flags; } GpukcKernelJob;
 

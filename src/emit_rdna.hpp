@@ -442,41 +442,28 @@ struct RdnaEmitter {
     }
 
     HD_STAGE void emit_sreg(uint32_t vd, uint32_t sr, bool allow_batch = false) {
+        auto sload_hidden = [&](uint32_t off, uint8_t kind) {
+            if (allow_batch) { uint32_t s = alloc_sload(false); s_load(0, s, 0, hidden_base + off); sloads[nsload++] = {uint8_t(s), uint8_t(vd), 0, kind}; }
+            else {
+                s_load(0, 90, 0, hidden_base + off); s_wait_lgkm();
+                if (kind == 2u) s_and_imm(90, 90, 0xFFFFu);
+                else if (kind == 3u) s_lshr_imm(90, 90, 16u);
+                v_mov_s(vd, 90);
+            }
+        };
         switch (sr) {
             case SR_TID_X: v_mov(vd, r_tidx); break;
             case SR_TID_Y: v_mov(vd, r_tidy); break;
             case SR_TID_Z: v_mov(vd, r_tidz); break;
             case SR_CTAID_X: v_mov_s(vd, is_r4() ? 0x75u : 2u); break;
-            case SR_CTAID_Y:
-                if (!is_r4()) v_mov_s(vd, 3u);
-                else { s_and_imm(90, 0x73u, 0xFFFFu); v_mov_s(vd, 90); }
-                break;
-            case SR_CTAID_Z:
-                if (!is_r4()) v_mov_s(vd, 4u);
-                else { s_lshr_imm(90, 0x73u, 16u); v_mov_s(vd, 90); }
-                break;
-            case SR_NCTAID_X: case SR_NCTAID_Y: case SR_NCTAID_Z: {
-                uint32_t off = hidden_base + (sr - SR_NCTAID_X) * 4u;
-                if (allow_batch) { uint32_t s = alloc_sload(false); s_load(0, s, 0, off); sloads[nsload++] = {uint8_t(s), uint8_t(vd), 0, 0}; }
-                else { s_load(0, 90, 0, off); s_wait_lgkm(); v_mov_s(vd, 90); }
-                break;
-            }
-            case SR_NTID_X:
-                if (allow_batch) { uint32_t s = alloc_sload(false); s_load(0, s, 0, hidden_base + 12u); sloads[nsload++] = {uint8_t(s), uint8_t(vd), 0, 2}; }
-                else { s_load(0, 90, 0, hidden_base + 12u); s_wait_lgkm(); s_and_imm(90, 90, 0xFFFFu); v_mov_s(vd, 90); }
-                break;
-            case SR_NTID_Y:
-                if (allow_batch) { uint32_t s = alloc_sload(false); s_load(0, s, 0, hidden_base + 12u); sloads[nsload++] = {uint8_t(s), uint8_t(vd), 0, 3}; }
-                else { s_load(0, 90, 0, hidden_base + 12u); s_wait_lgkm(); s_lshr_imm(90, 90, 16u); v_mov_s(vd, 90); }
-                break;
-            case SR_NTID_Z:
-                if (allow_batch) { uint32_t s = alloc_sload(false); s_load(0, s, 0, hidden_base + 16u); sloads[nsload++] = {uint8_t(s), uint8_t(vd), 0, 2}; }
-                else { s_load(0, 90, 0, hidden_base + 16u); s_wait_lgkm(); s_and_imm(90, 90, 0xFFFFu); v_mov_s(vd, 90); }
-                break;
-            case SR_LANEID:
-                vop3(0x31F, vd, 0xC1u, 0x80u); break; // v_mbcnt_lo_u32_b32 vd, -1, 0
-            case SR_CLUSTER_CTARANK:
-                st = GPUKC_ERR_UNSUPPORTED_OP; break;
+            case SR_CTAID_Y: if (!is_r4()) v_mov_s(vd, 3u); else { s_and_imm(90, 0x73u, 0xFFFFu); v_mov_s(vd, 90); } break;
+            case SR_CTAID_Z: if (!is_r4()) v_mov_s(vd, 4u); else { s_lshr_imm(90, 0x73u, 16u); v_mov_s(vd, 90); } break;
+            case SR_NCTAID_X: case SR_NCTAID_Y: case SR_NCTAID_Z: sload_hidden((sr - SR_NCTAID_X) * 4u, 0); break;
+            case SR_NTID_X: sload_hidden(12u, 2); break;
+            case SR_NTID_Y: sload_hidden(12u, 3); break;
+            case SR_NTID_Z: sload_hidden(16u, 2); break;
+            case SR_LANEID: vop3(0x31F, vd, 0xC1u, 0x80u); break;
+            case SR_CLUSTER_CTARANK: st = GPUKC_ERR_UNSUPPORTED_OP; break;
             default: v_mov_imm(vd, 0); break;
         }
     }
@@ -721,31 +708,23 @@ struct RdnaEmitter {
                 }
                 break;
             }
-            case OP_ATOM_GLOBAL: {
-                if (flt || (b64 && in.sub == AT_CAS)) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
-                uint32_t off = 0, ba = prep_gaddr(ir, in.src[0], off);
-                if (off) { v_mov_imm(0, off); v_mov_imm(1, 0); add64_v(2, 3, ba, ba + 1u, 0, 1); ba = 2; }
+            case OP_ATOM_GLOBAL: case OP_ATOM_SHARED: {
+                bool is_g = (in.op == OP_ATOM_GLOBAL);
+                if (flt || (b64 && (!is_g || in.sub == AT_CAS))) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
+                uint32_t off = 0, ba = is_g ? prep_gaddr(ir, in.src[0], off) : prep_saddr(ir, in.src[0], off);
+                if (off) {
+                    if (is_g) { v_mov_imm(0, off); v_mov_imm(1, 0); add64_v(2, 3, ba, ba + 1u, 0, 1); ba = 2; }
+                    else      { vop2_lit(0x25, 6, off, ba); ba = 6; }
+                }
                 if (in.sub == AT_CAS) {
-                    v_mov(6, load_op(ir, in.src[2], 1)); v_mov(7, load_op(ir, in.src[1], 2));
-                    g_atomic(0, vd, ba, 6, true, false);
-                } else {
-                    uint32_t idx = (in.sub == AT_ADD) ? 0 : (in.sub == AT_AND ? 1 : (in.sub == AT_OR ? 2 : (in.sub == AT_XOR ? 3 :
-                                   (in.sub == AT_MIN ? (sgn ? 4 : 6) : (in.sub == AT_MAX ? (sgn ? 5 : 7) : 8)))));
+                    if (is_g) { v_mov(6, load_op(ir, in.src[2], 1)); v_mov(7, load_op(ir, in.src[1], 2)); g_atomic(0, vd, ba, 6, true, false); }
+                    else      { uint32_t vc = load_op(ir, in.src[1], 4), vn = load_op(ir, in.src[2], 5); ds_cmpxchg(vd, ba, vc, vn); }
+                } else if (is_g) {
+                    static constexpr uint8_t IDX_U[8] = {0, 1, 2, 3, 6, 7, 8, 8}, IDX_S[8] = {0, 1, 2, 3, 4, 5, 8, 8};
+                    uint32_t idx = (sgn ? IDX_S : IDX_U)[in.sub & 7u];
                     if (b64) { v_mov(6, load_op(ir, in.src[1], 1)); v_mov(7, load_op_hi(ir, in.src[1], 2)); g_atomic(idx, vd, ba, 6, false, true); }
                     else g_atomic(idx, vd, ba, load_op(ir, in.src[1], 6), false, false);
-                }
-                break;
-            }
-            case OP_ATOM_SHARED: {
-                if (flt || b64) { st = GPUKC_ERR_UNSUPPORTED_OP; break; }
-                uint32_t off = 0, sa = prep_saddr(ir, in.src[0], off);
-                if (off) { vop2_lit(0x25, 6, off, sa); sa = 6; }
-                if (in.sub == AT_CAS) {
-                    uint32_t vc = load_op(ir, in.src[1], 4), vn = load_op(ir, in.src[2], 5);
-                    ds_cmpxchg(vd, sa, vc, vn);
-                } else {
-                    ds_rmw(in.sub, vd, sa, load_op(ir, in.src[1], 4), sgn);
-                }
+                } else ds_rmw(in.sub, vd, ba, load_op(ir, in.src[1], 4), sgn);
                 break;
             }
             case OP_ADD: case OP_SUB: {
