@@ -228,6 +228,7 @@ struct PtxIr {
             case OP_MIN: case OP_MAX: case OP_ABS: case OP_NEG:
             case OP_LD_GLOBAL: case OP_ST_GLOBAL: case OP_LD_SHARED: case OP_ST_SHARED:
                 return true;
+            case OP_BAR: return in.nsrc >= 2u;
             case OP_MBAR: return (in.sub == 1u || in.sub == 2u || in.sub == 4u) && !(in.flags & 1u);
             case OP_SHL: case OP_SHR: return in.src[1].kind == OK_IMM32;
             default: return false;
@@ -1829,7 +1830,7 @@ struct PtxIr {
                     if (bad)
                         for (uint8_t k = 0; k < nwr; ++k)
                             if (wr[k] < nvreg && !bs_get(non_u, wr[k])) { bs_set(non_u, wr[k]); chg = true; }
-                    if (in.pred_vid != 0xFFFFu && (in.op == OP_BRA || in.op == OP_RET || !sass_can_native_pred(in))) {
+                    if (in.pred_vid != 0xFFFFu && (in.op == OP_BRA || in.op == OP_RET || in.op == OP_BAR || !sass_can_native_pred(in))) {
                         if (in.pred_vid >= nvreg || bs_get(non_u, in.pred_vid)) div = true;
                     } else if (in.pred_vid == 0xFFFFu &&
                                (in.op == OP_BAR || in.op == OP_STSM || in.op == OP_SHFL || (in.op == OP_WGMMA && in.sub == 0u))) {
